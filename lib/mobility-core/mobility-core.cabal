@@ -373,6 +373,14 @@ library
       Kernel.External.SocialLogin.API
       Kernel.External.SocialLogin.Flow
       Kernel.External.SocialLogin.Types
+      Kernel.External.SocialSecurity.EShram.Encryption
+      Kernel.External.SocialSecurity.EShram.Flow
+      Kernel.External.SocialSecurity.EShram.Registration
+      Kernel.External.SocialSecurity.EShram.Types
+      Kernel.External.SocialSecurity.Interface
+      Kernel.External.SocialSecurity.Interface.EShram
+      Kernel.External.SocialSecurity.Interface.Types
+      Kernel.External.SocialSecurity.Types
       Kernel.External.SOS
       Kernel.External.SOS.ERSS.API
       Kernel.External.SOS.ERSS.Auth
@@ -1060,6 +1068,7 @@ test-suite mobility-core-tests
       ClickhouseValueTests
       ComputeIntersectionTests
       DistanceCalculation
+      EShramRegistration
       HdfcCbxMapping
       HedisClusterPipeline
       InMemCache
