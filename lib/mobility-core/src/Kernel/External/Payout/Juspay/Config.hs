@@ -32,3 +32,20 @@ data JuspayConfig = JuspayConfig
   }
   deriving stock (Show, Generic)
   deriving anyclass (FromJSON, ToJSON)
+
+data JuspayPayoutEncryptionConfig = JuspayPayoutEncryptionConfig
+  { -- | Juspay's RSA public key, PEM encoded, stored passetto-encrypted like 'merchantPrivateKey'.
+    -- The request JWE is encrypted to it.
+    juspayPublicKey :: EncryptedField 'AsEncrypted Text,
+    -- | Juspay's identifier for its key pair (the guide's @kid@). Sent as @kid@ in the JWE
+    -- header and in the body.
+    juspayKeyId :: Text,
+    -- | Juspay's identifier for our public key (the guide's @sid@). Sent as @sid@ in the body
+    -- and as @kid@ in the JWS header.
+    merchantKeyId :: Text,
+    -- | Our RSA private key, PEM encoded, whose public half was shared with Juspay. Signs the
+    -- request JWE (RS256), so @payload@ is a compact JWS whose payload is the JWE.
+    merchantPrivateKey :: EncryptedField 'AsEncrypted Text
+  }
+  deriving stock (Show, Generic)
+  deriving anyclass (FromJSON, ToJSON)
