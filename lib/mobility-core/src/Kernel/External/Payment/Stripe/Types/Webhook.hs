@@ -505,6 +505,7 @@ data Charge = Charge
     paid :: Bool,
     payment_intent :: Maybe Text,
     payment_method :: Maybe PaymentMethodId,
+    payment_method_details :: Maybe ChargePaymentMethodDetails,
     receipt_email :: Maybe Text,
     receipt_url :: Maybe Text,
     refunded :: Bool,
@@ -535,3 +536,15 @@ instance ToJSON Charge where
 
 instance ToSchema Charge where
   declareNamedSchema = genericDeclareNamedSchema S.stripPrefixUnderscoreIfAny
+
+newtype ChargePaymentMethodDetails = ChargePaymentMethodDetails
+  { card :: Maybe ChargeCardDetails
+  }
+  deriving stock (Show, Generic)
+  deriving anyclass (FromJSON, ToJSON, ToSchema)
+
+newtype ChargeCardDetails = ChargeCardDetails
+  { network_transaction_id :: Maybe Text
+  }
+  deriving stock (Show, Generic)
+  deriving anyclass (FromJSON, ToJSON, ToSchema)

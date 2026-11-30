@@ -172,6 +172,7 @@ data Charge = Charge
     outcome :: Maybe Value,
     paid :: Bool,
     paymentMethod :: Maybe Stripe.PaymentMethodId,
+    networkTransactionId :: Maybe Text,
     receiptEmail :: Maybe Text,
     receiptUrl :: Maybe Text,
     refunded :: Bool,

@@ -754,6 +754,7 @@ mkChargeObject Stripe.Charge {..} =
       fraudDetails = fraud_details,
       paymentIntentId = payment_intent,
       paymentMethod = payment_method,
+      networkTransactionId = payment_method_details >>= (.card) >>= (.network_transaction_id),
       receiptEmail = receipt_email,
       receiptUrl = receipt_url,
       ..
