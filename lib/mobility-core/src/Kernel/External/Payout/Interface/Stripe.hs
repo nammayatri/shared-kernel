@@ -216,6 +216,7 @@ mkPayoutObject Stripe.PayoutObject {..} =
       statementDescriptor = statement_descriptor,
       failureCode = failure_code,
       failureMessage = failure_message,
+      traceId = trace_id >>= (.value),
       payoutType = _type,
       ..
     }
