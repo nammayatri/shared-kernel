@@ -79,7 +79,7 @@ createPayoutOrder serviceConfig req = case serviceConfig of
         >>= either (throwError . PayoutNotSent . show) pure
 
     mCreateTransferResp <-
-      if adjustedTransferAmount > 0
+      if adjustedTransferAmount /= 0
         then
           withTryCatch "createTransfer" (Stripe.createTransfer cfg (mkTransferReq connectedAccountId adjustedTransferAmount req))
             >>= either rethrowTransferError (pure . Just)
@@ -116,13 +116,16 @@ createPayoutOrder serviceConfig req = case serviceConfig of
 
     mkTransferReq :: Text -> HighPrecMoney -> CreatePayoutOrderReq -> CreateTransferReq
     mkTransferReq connectedAccountId adjustedTransferAmount CreatePayoutOrderReq {..} =
-      CreateTransferReq
-        { amount = adjustedTransferAmount,
-          currency,
-          senderAccountId = TransferPlatformAccount,
-          destinationAccount = TransferConnectedAccount connectedAccountId,
-          description = Just remark
-        }
+      let (senderAccountId, destinationAccount)
+            | adjustedTransferAmount > 0 = (TransferPlatformAccount, TransferConnectedAccount connectedAccountId)
+            | otherwise = (TransferConnectedAccount connectedAccountId, TransferPlatformAccount)
+       in CreateTransferReq
+            { amount = abs adjustedTransferAmount,
+              currency,
+              senderAccountId,
+              destinationAccount,
+              description = Just remark
+            }
 
     mkCreatePayoutOrderResp :: Maybe HighPrecMoney -> Maybe CreateTransferResp -> CreateExternalPayoutResp -> CreatePayoutOrderResp
     mkCreatePayoutOrderResp merchantTopUpAmount mTransferResp CreateExternalPayoutResp {..} =
