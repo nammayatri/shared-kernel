@@ -110,8 +110,11 @@ library
       Kernel.External.Grid.Types
       Kernel.External.GSTEInvoice.CharteredInfo.Flow
       Kernel.External.GSTEInvoice.CharteredInfo.Types
+      Kernel.External.GSTEInvoice.DigiGST.Flow
+      Kernel.External.GSTEInvoice.DigiGST.Types
       Kernel.External.GSTEInvoice.Interface
       Kernel.External.GSTEInvoice.Interface.CharteredInfo
+      Kernel.External.GSTEInvoice.Interface.DigiGST
       Kernel.External.GSTEInvoice.Interface.Types
       Kernel.External.GSTEInvoice.Types
       Kernel.External.IncidentReport
