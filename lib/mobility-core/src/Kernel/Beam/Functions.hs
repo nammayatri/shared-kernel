@@ -4,6 +4,7 @@ module Kernel.Beam.Functions
     FromTType'' (..),
     ToTType'' (..),
     FromCacType (..),
+    IsOwner (..),
     meshConfig,
     runInReplica,
     runInDashboardDb,
@@ -109,6 +110,14 @@ class
     | a -> t
   where
   toTType'' :: a -> t
+
+-- | Typeclass for ownership checks. Instances are defined in the app layer
+class IsOwner a where
+  isOwner :: (MonadFlow m, CacheFlow m r, EsqDBFlow m r) => a -> m Bool
+
+-- | Default: no ownership check for any type without a specific instance.
+instance {-# OVERLAPPABLE #-} IsOwner a where
+  isOwner _ = pure True
 
 meshConfig :: MeshConfig
 meshConfig =
@@ -398,12 +407,20 @@ findOneWithKV ::
   ( BeamTableFlow table m,
     CacheFlow m r,
     EsqDBFlow m r,
+    IsOwner a,
     FromTType' (table Identity) a
   ) =>
   Where Postgres table ->
   m (Maybe a)
 findOneWithKV where' = withUpdatedMeshConfig (Proxy @table) $ \updatedMeshConfig -> do
-  findOneInternal updatedMeshConfig fromTType' where'
+  result <- findOneInternal updatedMeshConfig fromTType' where'
+  case result of
+    Nothing  -> pure Nothing
+    Just row -> do
+      confirmed <- isOwner row
+      if confirmed
+        then pure (Just row)
+        else throwError AccessDenied
 
 findOneWithKVRedis ::
   forall table m r a.
