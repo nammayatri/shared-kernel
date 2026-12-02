@@ -1,5 +1,3 @@
-{-# LANGUAGE DataKinds #-}
-
 module Kernel.External.SMS.CerfSms.API where
 
 import EulerHS.Prelude

@@ -1,6 +1,3 @@
-{-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE RecordWildCards #-}
-
 module Kernel.External.SMS.CerfSms.Flow where
 
 import qualified Data.Aeson as A

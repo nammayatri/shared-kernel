@@ -13,7 +13,6 @@
 -}
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE PackageImports #-}
-{-# LANGUAGE UndecidableInstances #-}
 
 module Kernel.Utils.Servant.SignatureAuth where
 

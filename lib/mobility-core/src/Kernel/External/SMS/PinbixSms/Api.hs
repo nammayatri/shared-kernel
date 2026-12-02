@@ -1,5 +1,3 @@
-{-# LANGUAGE DataKinds #-}
-
 module Kernel.External.SMS.PinbixSms.Api where
 
 import EulerHS.Prelude

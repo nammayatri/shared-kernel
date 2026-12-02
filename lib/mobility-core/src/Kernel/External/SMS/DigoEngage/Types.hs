@@ -1,4 +1,3 @@
-{-# LANGUAGE DeriveAnyClass #-}
 {-
   Copyright 2022-23, Juspay India Pvt Ltd
 
@@ -12,10 +11,6 @@
 
   General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
 -}
-{-# LANGUAGE DeriveGeneric #-}
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE UndecidableInstances #-}
 
 module Kernel.External.SMS.DigoEngage.Types where
 

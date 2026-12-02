@@ -1,6 +1,3 @@
-{-# LANGUAGE DeriveGeneric #-}
-{-# LANGUAGE DuplicateRecordFields #-}
-
 module Kernel.External.SMS.KarixSms.Types where
 
 import Data.Aeson
