@@ -1,6 +1,3 @@
-{-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE RecordWildCards #-}
-
 module Kernel.External.SMS.PinbixSms.Flow where
 
 import qualified Data.Text as T

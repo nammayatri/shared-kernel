@@ -11,9 +11,7 @@
 
   General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
 -}
-{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PackageImports #-}
-{-# LANGUAGE TypeApplications #-}
 
 module Kernel.External.SOS.GJ112.Auth
   ( getGJ112Token,

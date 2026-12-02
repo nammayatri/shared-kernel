@@ -12,8 +12,6 @@
   General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
 -}
 {-# LANGUAGE DerivingStrategies #-}
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
 -- | JOSE: JWS signing and JWE encryption, in the nested arrangement banks commonly require --
 -- sign the plaintext, then encrypt the signature envelope.
