@@ -97,7 +97,9 @@ data CreateTicketReq = CreateTicketReq
     -- | Xyne-only dedup key for the first message on the thread. Ignored by Zendesk/Kapture.
     xyneExternalId :: Maybe Text,
     -- | Support-bot label (CREATE_TICKET, CLOSED, FEEDBACK_TICKET); Xyne form field.
-    xyneBotLabel :: Maybe Text
+    xyneBotLabel :: Maybe Text,
+    xyneCustomerRating :: Maybe Int,
+    xyneAirportType :: Maybe Text
   }
   deriving (Show, Eq, Generic, ToJSON, FromJSON, ToSchema)
 
