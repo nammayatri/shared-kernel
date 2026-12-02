@@ -436,6 +436,7 @@ type NavigationRouteAPI =
     :> QueryParam "exclude" Text
     :> QueryParam "waypoints" Text
     :> QueryParam "radiuses" Text
+    :> QueryParam "hints" Text
     :> Get '[JSON] OsrmNavigationRouteResp
 
 -- | A route for turn-by-turn navigation: OSRM's route with only the fields a navigation engine reads,
@@ -573,9 +574,20 @@ data NavigationRouteOptions = NavigationRouteOptions
     -- | Points to drive through on the way to the destination, in travel order (for example some points
     -- of a route quoted earlier, so the vehicle takes the same roads). OSRM passes through them without
     -- treating them as stops; when they don't fit the road network the route is made without them.
-    viaPoints :: [Maps.LatLong]
+    viaPoints :: [ViaPoint]
   }
   deriving (Generic, Show, ToJSON)
+
+-- | A point for the route to drive through (see 'viaPoints'), with the OSRM hint that puts it on a particular
+-- road when one is known (from 'getOsrmMatchedPoints'). With a hint OSRM uses that exact piece of road instead
+-- of snapping the point to the nearest one, which may be a service road, the other carriageway or a cross
+-- street. OSRM accepts a hint only for the map data it was made with and for exactly the coordinate it was
+-- made for, so @viaLocation@ must be the point as sent to /match; otherwise OSRM snaps the point itself.
+data ViaPoint = ViaPoint
+  { viaLocation :: Maps.LatLong,
+    viaHint :: Maybe Text
+  }
+  deriving (Generic, Show, Eq, ToJSON)
 
 type NavigationRouteFlow m r =
   ( HasCallStack,
@@ -598,7 +610,7 @@ type NavigationRouteFlow m r =
 -- nearby, or points that can't be connected), the route is fetched again without them and carries
 -- @followsSearchRoute: false@. Any other failure (timeout, server error) is thrown without a retry.
 getOsrmNavigationRoute ::
-  NavigationRouteFlow m r =>
+  (NavigationRouteFlow m r) =>
   Maybe Text ->
   Maybe Text ->
   BaseUrl ->
@@ -635,6 +647,7 @@ data NavigationRouteLog = NavigationRouteLog
   { origin :: Maps.LatLong,
     waypoints :: [Maps.LatLong],
     viaPointCount :: Int,
+    hintedViaPointCount :: Int,
     originBearing :: Maybe Double,
     excludeTolls :: Bool
   }
@@ -642,13 +655,13 @@ data NavigationRouteLog = NavigationRouteLog
 
 -- | One call to OSRM, logged to Kafka; the result is returned so the caller can inspect a refusal.
 callOsrmNavigationRouteAPI ::
-  NavigationRouteFlow m r =>
+  (NavigationRouteFlow m r) =>
   Maybe Text ->
   Maybe Text ->
   BaseUrl ->
   Maps.TravelMode ->
   Maps.LatLong ->
-  [Maps.LatLong] ->
+  [ViaPoint] ->
   [Maps.LatLong] ->
   Maybe Double ->
   Bool ->
@@ -659,10 +672,11 @@ callOsrmNavigationRouteAPI entityId merchantCityId osrmUrl travelMode origin via
       coordinates = navigationCoordinates origin viaPoints waypoints originBearing
       exclude = if excludeTolls then Just "toll" else Nothing
       viaPointCount = length viaPoints
+      hintedViaPointCount = length (filter (isJust . (.viaHint)) viaPoints)
   rsp <-
     callAPI
       osrmUrl
-      (eulerClient profile (PointsList coordinates.routeCoordinates) "true" "full" "polyline6" "distance,duration,speed,nodes" "false" "true" coordinates.bearingValues exclude coordinates.stopIndices coordinates.radiusValues)
+      (eulerClient profile (PointsList coordinates.routeCoordinates) "true" "full" "polyline6" "distance,duration,speed,nodes" "false" "true" coordinates.bearingValues exclude coordinates.stopIndices coordinates.radiusValues coordinates.hintValues)
       "osrm-navigation-route"
       (Proxy @NavigationRouteAPI)
   fork "Logging external API Call of OsrmNavigationRouteAPI OSRM" $
@@ -679,17 +693,24 @@ data NavigationCoordinates = NavigationCoordinates
     bearingValues :: Maybe Text,
     -- | How far from its coordinate OSRM may look for a road: bounded for the guide points, so a point
     -- with no road nearby is refused instead of snapped to a distant road. Absent without guide points.
-    radiusValues :: Maybe Text
+    radiusValues :: Maybe Text,
+    -- | The guide points' hints (see 'ViaPoint'), empty for the origin, the waypoints and any guide point
+    -- without one. Absent when no guide point has a hint, so such a request is the same as before hints.
+    hintValues :: Maybe Text
   }
   deriving (Show, Eq)
 
-navigationCoordinates :: Maps.LatLong -> [Maps.LatLong] -> [Maps.LatLong] -> Maybe Double -> NavigationCoordinates
+navigationCoordinates :: Maps.LatLong -> [ViaPoint] -> [Maps.LatLong] -> Maybe Double -> NavigationCoordinates
 navigationCoordinates origin viaPoints waypoints originBearing =
   NavigationCoordinates
-    { routeCoordinates = origin : viaPoints <> waypoints,
+    { routeCoordinates = origin : map (.viaLocation) viaPoints <> waypoints,
       stopIndices = onlyWithGuidePoints $ T.intercalate ";" $ map show $ 0 : [viaCount + 1 .. viaCount + length waypoints],
       bearingValues = bearingsParam (viaCount + length waypoints) <$> originBearing,
-      radiusValues = onlyWithGuidePoints $ T.intercalate ";" $ "unlimited" : replicate viaCount (show guidePointSnapRadiusMeters) <> replicate (length waypoints) "unlimited"
+      radiusValues = onlyWithGuidePoints $ T.intercalate ";" $ "unlimited" : replicate viaCount (show guidePointSnapRadiusMeters) <> replicate (length waypoints) "unlimited",
+      hintValues =
+        if any (isJust . (.viaHint)) viaPoints
+          then Just $ T.intercalate ";" $ "" : map (fromMaybe "" . (.viaHint)) viaPoints <> replicate (length waypoints) ""
+          else Nothing
     }
   where
     viaCount = length viaPoints
@@ -745,3 +766,98 @@ guideFallbackReasonFromBody body = case A.decode body of
 -- | OSRM's route with @tollsAvoided@ and @followsSearchRoute@ added.
 navigationRouteResp :: Bool -> Bool -> OsrmNavigationRouteResp -> NavigationRouteResp
 navigationRouteResp tollsAvoided followsSearchRoute OsrmNavigationRouteResp {code, routes} = NavigationRouteResp {..}
+
+-- Map matching for guide points: where on the road network a sequence of points lies, and the hint for each.
+-- Separate from 'MatchAPI', which snap-to-road uses to measure a trip and asks for the matched route itself.
+
+-- | OSRM's match endpoint, asked only where each point landed (no route geometry or steps).
+type MatchedPointsAPI =
+  "match"
+    :> "v1"
+    :> Capture "profile" OSRMProfile
+    :> Capture "coordinates" PointsList
+    :> MandatoryQueryParam "overview" Text
+    :> MandatoryQueryParam "gaps" Text
+    :> MandatoryQueryParam "radiuses" Text
+    :> Get '[JSON] OsrmMatchedPointsResp
+
+-- | OSRM's answer to 'MatchedPointsAPI': one tracepoint per point sent, null for a point it could not match.
+-- The matched route itself is not read.
+newtype OsrmMatchedPointsResp = OsrmMatchedPointsResp
+  { tracepoints :: [Maybe MatchedPoint]
+  }
+  deriving stock (Generic, Show, Eq)
+  deriving anyclass (FromJSON, ToJSON)
+
+-- | Where map matching put one point: on which road, how far it had to move, and the hint that puts a route
+-- coordinate on exactly that piece of road (see 'ViaPoint').
+data MatchedPoint = MatchedPoint
+  { -- | The point on the road.
+    location :: Location,
+    -- | The road's name; empty or absent for an unnamed road.
+    name :: Maybe Text,
+    -- | Metres from the point sent to 'location'.
+    distance :: Double,
+    hint :: Text
+  }
+  deriving stock (Generic, Show, Eq)
+  deriving anyclass (FromJSON, ToJSON)
+
+-- | What is logged to Kafka for each call.
+data MatchedPointsLog = MatchedPointsLog
+  { pointCount :: Int,
+    matchRadiusMeters :: Int
+  }
+  deriving (Generic, Show, ToJSON)
+
+-- | Where OSRM's map matching puts each of @points@, read as one trip in order: one entry per point, 'Nothing'
+-- for a point it could not place. Unlike snapping one point to its nearest road, matching chooses the road that
+-- fits the whole sequence, so a point beside a service road, at a junction or under a flyover lands on the road
+-- the sequence actually follows, in the direction it is travelled.
+--
+-- @radiusMeters@ is how far from its road a point may be (OSRM treats it like a GPS accuracy). OSRM matches at
+-- most its @--max-matching-size@ points (99 on the Namma Yatri servers) in one call. When it matches none of
+-- the points, or there are too many, every entry is 'Nothing' (and the reason is logged), so the caller can
+-- carry on without hints; any other failure is thrown.
+getOsrmMatchedPoints ::
+  (NavigationRouteFlow m r) =>
+  Maybe Text ->
+  Maybe Text ->
+  BaseUrl ->
+  Maps.TravelMode ->
+  Int ->
+  [Maps.LatLong] ->
+  m [Maybe MatchedPoint]
+getOsrmMatchedPoints _ _ _ _ _ [] = pure []
+getOsrmMatchedPoints entityId merchantCityId osrmUrl travelMode radiusMeters points = do
+  let eulerClient = Euler.client (Proxy @MatchedPointsAPI)
+      radiuses = T.intercalate ";" (replicate (length points) (show radiusMeters))
+  rsp <-
+    callAPI
+      osrmUrl
+      (eulerClient (toOSRMProfile travelMode) (PointsList points) "false" "ignore" radiuses)
+      "osrm-matched-points"
+      (Proxy @MatchedPointsAPI)
+  fork "Logging external API Call of OsrmMatchedPointsAPI OSRM" $
+    ApiCallLogger.pushExternalApiCallDataToKafka "OsrmMatchedPointsAPI" "OSRM" entityId merchantCityId (Just MatchedPointsLog {pointCount = length points, matchRadiusMeters = radiusMeters}) rsp
+  case rsp of
+    Right resp -> pure $ take (length points) (resp.tracepoints <> repeat Nothing)
+    Left err
+      | Just reason <- noMatchReason err -> do
+        logInfo $ "OSRM matched none of the points: " <> reason
+        pure (Nothing <$ points)
+    Left err -> throwError $ FailedToCallOsrmMatchAPI (show err)
+
+-- | The OSRM error code when it placed none of the points, so that carrying on without them is right: @NoMatch@
+-- (no road fits the points) or @TooBig@ (more points than the server matches in one call). 'Nothing' for any
+-- other failure.
+noMatchReason :: ClientError -> Maybe Text
+noMatchReason = \case
+  FailureResponse _ Response {responseBody} -> noMatchReasonFromBody responseBody
+  _ -> Nothing
+
+-- | 'noMatchReason' for an OSRM error response body.
+noMatchReasonFromBody :: LBS.ByteString -> Maybe Text
+noMatchReasonFromBody body = case A.decode body of
+  Just (OsrmErrorBody code _) | code `elem` ["NoMatch", "TooBig"] -> Just code
+  _ -> Nothing
