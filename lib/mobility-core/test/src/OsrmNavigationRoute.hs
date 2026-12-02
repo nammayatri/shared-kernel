@@ -18,12 +18,17 @@ import Data.Aeson ((.=))
 import qualified Data.Aeson as A
 import EulerHS.Prelude
 import Kernel.External.Maps.OSRM.RoadsClient
-  ( NavigationCoordinates (..),
+  ( Location (..),
+    MatchedPoint (..),
+    NavigationCoordinates (..),
+    OsrmMatchedPointsResp (..),
     OsrmNavigationRouteResp,
+    ViaPoint (..),
     guideFallbackReasonFromBody,
     guidePointSnapRadiusMeters,
     navigationCoordinates,
     navigationRouteResp,
+    noMatchReasonFromBody,
   )
 import Kernel.External.Maps.Types (LatLong (..))
 import Test.Tasty
@@ -36,6 +41,10 @@ via2 = LatLong 12.94389 77.62110
 stop1 = LatLong 12.94400 77.62000
 destination = LatLong 12.94481 77.61974
 
+-- | A guide point without a hint.
+unhinted :: LatLong -> ViaPoint
+unhinted point = ViaPoint point Nothing
+
 withoutGuidePoints :: TestTree
 withoutGuidePoints =
   testCase "without guide points every coordinate is a stop and no extra parameters are sent" $ do
@@ -44,25 +53,26 @@ withoutGuidePoints =
     stopIndices coordinates @?= Nothing
     radiusValues coordinates @?= Nothing
     bearingValues coordinates @?= Nothing
+    hintValues coordinates @?= Nothing
 
 guidePointsArePassThrough :: TestTree
 guidePointsArePassThrough =
   testCase "guide points come between the origin and the destination and are not stops" $ do
-    let coordinates = navigationCoordinates origin [via1, via2] [destination] Nothing
+    let coordinates = navigationCoordinates origin (map unhinted [via1, via2]) [destination] Nothing
     routeCoordinates coordinates @?= [origin, via1, via2, destination]
     stopIndices coordinates @?= Just "0;3"
 
 guidePointsBeforeEveryStop :: TestTree
 guidePointsBeforeEveryStop =
   testCase "every waypoint after the guide points stays a stop" $ do
-    let coordinates = navigationCoordinates origin [via1, via2] [stop1, destination] Nothing
+    let coordinates = navigationCoordinates origin (map unhinted [via1, via2]) [stop1, destination] Nothing
     routeCoordinates coordinates @?= [origin, via1, via2, stop1, destination]
     stopIndices coordinates @?= Just "0;3;4"
 
 guidePointsHaveBoundedRadius :: TestTree
 guidePointsHaveBoundedRadius =
   testCase "only the guide points have a bounded snap radius" $ do
-    let coordinates = navigationCoordinates origin [via1, via2] [destination] Nothing
+    let coordinates = navigationCoordinates origin (map unhinted [via1, via2]) [destination] Nothing
         radius = show guidePointSnapRadiusMeters
     radiusValues coordinates @?= Just ("unlimited;" <> radius <> ";" <> radius <> ";unlimited")
 
@@ -70,12 +80,69 @@ headingCoversEveryCoordinate :: TestTree
 headingCoversEveryCoordinate =
   testCase "the heading is for the origin only, with an empty entry for each other coordinate" $ do
     bearingValues (navigationCoordinates origin [] [destination] (Just 90)) @?= Just "90,45;"
-    bearingValues (navigationCoordinates origin [via1, via2] [destination] (Just 90)) @?= Just "90,45;;;"
+    bearingValues (navigationCoordinates origin (map unhinted [via1, via2]) [destination] (Just 90)) @?= Just "90,45;;;"
 
 headingWrapsAround :: TestTree
 headingWrapsAround =
   testCase "a heading past 360 degrees wraps around" $
-    bearingValues (navigationCoordinates origin [] [destination] (Just 365)) @?= Just "5,45;"
+    bearingValues (navigationCoordinates origin [] [destination] (Just 365))
+      @?= Just "5,45;"
+
+noHintsParameterWithoutHints :: TestTree
+noHintsParameterWithoutHints =
+  testCase "guide points without hints send no hints, as before hints existed" $
+    hintValues (navigationCoordinates origin (map unhinted [via1, via2]) [destination] Nothing)
+      @?= Nothing
+
+hintsOnlyForGuidePoints :: TestTree
+hintsOnlyForGuidePoints =
+  testCase "hints are sent for the guide points that have one, empty for every other coordinate" $ do
+    let viaPoints = [ViaPoint via1 (Just "hintA"), ViaPoint via2 Nothing]
+        coordinates = navigationCoordinates origin viaPoints [stop1, destination] Nothing
+    routeCoordinates coordinates @?= [origin, via1, via2, stop1, destination]
+    hintValues coordinates @?= Just ";hintA;;;"
+
+hintsForEveryGuidePoint :: TestTree
+hintsForEveryGuidePoint =
+  testCase "with a hint for every guide point, only the origin and the destination are empty" $
+    hintValues (navigationCoordinates origin [ViaPoint via1 (Just "hintA"), ViaPoint via2 (Just "hintB")] [destination] Nothing)
+      @?= Just ";hintA;hintB;"
+
+readsMatchedPoints :: TestTree
+readsMatchedPoints =
+  testCase "a /match answer gives each point's road, distance and hint, and nothing for a point it could not place" $ do
+    let body =
+          A.object
+            [ "code" .= ("Ok" :: Text),
+              "matchings" .= [A.object ["confidence" .= (0.9 :: Double), "distance" .= (120.5 :: Double)]],
+              "tracepoints"
+                .= [ A.object
+                       [ "location" .= [77.627954, 12.937884 :: Double],
+                         "name" .= ("Inner Ring Road" :: Text),
+                         "distance" .= (23.1 :: Double),
+                         "hint" .= ("WPsAgP___38" :: Text),
+                         "matchings_index" .= (0 :: Int),
+                         "waypoint_index" .= (0 :: Int),
+                         "alternatives_count" .= (2 :: Int)
+                       ],
+                     A.Null
+                   ]
+            ]
+    (A.decode (A.encode body) :: Maybe OsrmMatchedPointsResp)
+      @?= Just
+        ( OsrmMatchedPointsResp
+            [ Just (MatchedPoint (Location (LatLong 12.937884 77.627954)) (Just "Inner Ring Road") 23.1 "WPsAgP___38"),
+              Nothing
+            ]
+        )
+
+noMatchCarriesOn :: TestTree
+noMatchCarriesOn =
+  testCase "when /match places none of the points, or gets too many, the caller carries on without hints" $ do
+    noMatchReasonFromBody "{\"code\":\"NoMatch\",\"message\":\"Could not match the trace.\"}" @?= Just "NoMatch"
+    noMatchReasonFromBody "{\"code\":\"TooBig\",\"message\":\"Too many trace coordinates\"}" @?= Just "TooBig"
+    noMatchReasonFromBody "{\"code\":\"InvalidUrl\",\"message\":\"URL string malformed\"}" @?= Nothing
+    noMatchReasonFromBody "<html>502 Bad Gateway</html>" @?= Nothing
 
 fallsBackWhenPointsDontFitTheRoads :: TestTree
 fallsBackWhenPointsDontFitTheRoads =
@@ -192,7 +259,8 @@ keepsOnlyNavigationFields =
 refusesStepWithoutIntersections :: TestTree
 refusesStepWithoutIntersections =
   testCase "a step without intersections is refused, as the navigation engine would crash on it" $
-    (A.decode (A.encode (osrmResponse [])) :: Maybe OsrmNavigationRouteResp) @?= Nothing
+    (A.decode (A.encode (osrmResponse [])) :: Maybe OsrmNavigationRouteResp)
+      @?= Nothing
 
 osrmNavigationRouteTests :: TestTree
 osrmNavigationRouteTests =
@@ -204,6 +272,11 @@ osrmNavigationRouteTests =
       guidePointsHaveBoundedRadius,
       headingCoversEveryCoordinate,
       headingWrapsAround,
+      noHintsParameterWithoutHints,
+      hintsOnlyForGuidePoints,
+      hintsForEveryGuidePoint,
+      readsMatchedPoints,
+      noMatchCarriesOn,
       fallsBackWhenPointsDontFitTheRoads,
       doesNotFallBackOnOtherFailures,
       keepsOnlyNavigationFields,
