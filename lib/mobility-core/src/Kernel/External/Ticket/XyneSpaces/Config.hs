@@ -25,6 +25,9 @@ data XyneSpacesCfg = XyneSpacesCfg
     -- | The desk channel this merchant talks to.
     channelId :: Text,
     sosChannelId :: Maybe Text,
+    -- | Channel for tickets raised from ride-end feedback. 'Nothing' keeps
+    -- them in 'channelId'.
+    rideEndFeedbackChannelId :: Maybe Text,
     -- | Fallback sender id used on inbound DESK_REPLY webhooks when the payload
     -- omits @replierUserId@. Treated as an opaque @Id User@ — a real dashboard
     -- user row is not required.
