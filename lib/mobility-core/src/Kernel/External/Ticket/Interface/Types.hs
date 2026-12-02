@@ -99,7 +99,13 @@ data CreateTicketReq = CreateTicketReq
     -- | Support-bot label (CREATE_TICKET, CLOSED, FEEDBACK_TICKET); Xyne form field.
     xyneBotLabel :: Maybe Text,
     xyneCustomerRating :: Maybe Int,
-    xyneAirportType :: Maybe Text
+    xyneAirportType :: Maybe Text,
+    -- | Booking the ticket is about when it has no ride yet (a scheduled ride
+    -- before its driver); Xyne form field "Booking ID". Ignored by Zendesk/Kapture.
+    xyneBookingId :: Maybe Text,
+    -- | Pickup time of that scheduled booking; Xyne form field "Scheduled At" (IST).
+    -- Ignored by Zendesk/Kapture.
+    xyneScheduledAt :: Maybe UTCTime
   }
   deriving (Show, Eq, Generic, ToJSON, FromJSON, ToSchema)
 
