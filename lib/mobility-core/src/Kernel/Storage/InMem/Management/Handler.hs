@@ -64,7 +64,9 @@ getValue mbToken req = do
     Nothing ->
       InMemGetResponse {found = False, value = Nothing}
     Just keyInfo ->
-      InMemGetResponse {found = True, value = Ae.decode (cachedJson keyInfo)}
+      -- Encoded on demand: the cache keeps only the value, not a JSON copy.
+      case cachedValue keyInfo of
+        InMemValue a -> InMemGetResponse {found = True, value = Just (Ae.toJSON a)}
 
 refreshCache ::
   (MonadFlow m, MonadReader r m, HasInMemEnv r, HedisFlow m r, TryException m) =>
