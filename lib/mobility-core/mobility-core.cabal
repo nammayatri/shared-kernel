@@ -556,6 +556,7 @@ library
       Kernel.Storage.Hedis.Error
       Kernel.Storage.Hedis.Queries
       Kernel.Storage.InMem
+      Kernel.Storage.InMem.Arena
       Kernel.Storage.InMem.Management.API
       Kernel.Storage.InMem.Management.Handler
       Kernel.Storage.InMem.Management.SidecarClient
@@ -752,6 +753,8 @@ library
       UndecidableInstances
       OverloadedRecordDot
   ghc-options: -fwrite-ide-info -hiedir=.hie -Wall -Wcompat -Widentities -fhide-source-paths -Werror
+  c-sources:
+      cbits/inmem_arena.c
   build-depends:
       aeson
     , aeson-casing
@@ -796,6 +799,7 @@ library
     , formatting
     , generic-lens
     , geojson
+    , ghc-compact
     , hashable
     , hedis
     , hex-text
@@ -962,6 +966,7 @@ executable master-cloud-forward-itest
     , formatting
     , generic-lens
     , geojson
+    , ghc-compact
     , hashable
     , hedis
     , hex-text
@@ -1153,6 +1158,7 @@ test-suite mobility-core-tests
     , formatting
     , generic-lens
     , geojson
+    , ghc-compact
     , hashable
     , hedis
     , hex-text
