@@ -261,10 +261,10 @@ reclaimArenas inMemEnv = do
   let inMemCache = inMemEnv.inMemHashMap
       arenas = inMemEnv.inMemArenas
   entries <- HM.toList . cache <$> readIORef inMemCache
-  let liveBy = IM.fromListWith (+) [(info.arenaId, fromIntegral info.cacheDataSize) | (_, info) <- entries, info.arenaId >= 0]
+  let liveBy = IM.fromListWith (+) [(ki.arenaId, fromIntegral ki.cacheDataSize) | (_, ki) <- entries, ki.arenaId >= 0]
   (emptyArenas, sparse) <- planReclaim arenas liveBy
-  forM_ [(k, info) | (k, info) <- entries, info.arenaId `IS.member` sparse] $ \(k, info) ->
-    case cachedValue info of
+  forM_ [(k, ki) | (k, ki) <- entries, ki.arenaId `IS.member` sparse] $ \(k, ki) ->
+    case cachedValue ki of
       InMemValue a -> do
         placed <- placeValue arenas a
         case placed of
@@ -272,7 +272,7 @@ reclaimArenas inMemEnv = do
           Just (moved, arena, bytes) ->
             atomicModifyIORef' inMemCache $ \cur ->
               let adjustEntry i
-                    | i.entryGen == info.entryGen = i {cachedValue = InMemValue moved, arenaId = arena, cacheDataSize = fromIntegral bytes}
+                    | i.entryGen == ki.entryGen = i {cachedValue = InMemValue moved, arenaId = arena, cacheDataSize = fromIntegral bytes}
                     | otherwise = i
                   newCache = HM.adjust adjustEntry k (cache cur)
                in (newCache `seq` cur {cache = newCache}, ())
