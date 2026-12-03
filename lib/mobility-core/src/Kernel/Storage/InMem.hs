@@ -37,7 +37,6 @@ import qualified Network.HTTP.Client as HTTP
 import Servant.Client (parseBaseUrl)
 import qualified System.Environment as Se
 import Text.Hex (encodeHex)
-import Unsafe.Coerce (unsafeCoerce)
 
 defaultInMemCacheInfo :: UTCTime -> InMemCacheInfo
 defaultInMemCacheInfo now = InMemCacheInfo {cache = mempty, cacheSize = 0, createdAt = now}
@@ -79,19 +78,23 @@ withInMemCache cacheKeys ttlInSeconds fn = do
                     void $
                       atomicModifyIORef' inMemCache $ \cur ->
                         (cur {cache = HM.adjust (\(i :: InMemKeyInfo) -> i {lastUsed = now}) cacheKey (cache cur)}, ())
-                  pure (unsafeCoerce (cachedData resAny))
+                  -- The key carries the type name, so the cast only fails on a
+                  -- genuine collision; treat that as a miss rather than
+                  -- returning a value of the wrong type.
+                  case cachedValue resAny of
+                    InMemValue a -> maybe (recache inMemEnv inMemCache now cacheKey) pure (cast a)
                 else recache inMemEnv inMemCache now cacheKey
             Nothing -> recache inMemEnv inMemCache now cacheKey
     else fn
   where
     recache env inMemCache now cacheKey = do
       res <- fn
-      -- Size from the JSON we store anyway; the old sizeOf rendered the whole
-      -- value with 'show' just to count characters — a second full
-      -- serialization of a fat config object on every miss.
-      let encodedRes = Ae.encode res
-          sizeOfRes = fromIntegral (BSL.length encodedRes)
-          keyInfo = InMemKeyInfo {lastUsed = now, cachedData = unsafeCoerce @_ @Any res, cachedJson = encodedRes, cacheDataSize = sizeOfRes, createdAt = now, ttlInSeconds = ttlInSeconds}
+      -- Size = length of the JSON encoding. The encoding is only measured and
+      -- is garbage right after: storing it would keep a second full copy of
+      -- every entry alive. The management endpoint re-encodes from
+      -- 'cachedValue' on demand.
+      let sizeOfRes = fromIntegral (BSL.length (Ae.encode res))
+          keyInfo = sizeOfRes `seq` InMemKeyInfo {lastUsed = now, cachedValue = InMemValue res, cacheDataSize = sizeOfRes, createdAt = now, ttlInSeconds = ttlInSeconds}
       void $
         atomicModifyIORef' inMemCache $ \old ->
           let newCache = HM.insert cacheKey keyInfo (cache old)
