@@ -16,6 +16,7 @@ module Kernel.Types.CacheFlow where
 import EulerHS.Prelude
 import Kernel.Prelude
 import Kernel.Storage.Hedis (HedisFlow)
+import Kernel.Storage.InMem.Arena (Arenas)
 import Kernel.Types.Common
 import Kernel.Utils.Dhall
 import qualified Network.HTTP.Client as HTTP
@@ -63,19 +64,31 @@ type Bytes = Integer
 data InMemValue where
   InMemValue :: (Typeable a, ToJSON a) => a -> InMemValue
 
+-- | Strict fields: entries are small and fixed-size, and must not hold thunks.
+-- Times are monotonic nanoseconds (GHC.Clock): on a hit, the TTL check is one
+-- Word64 comparison. UTCTime arithmetic cost ~270 ns per check.
 data InMemKeyInfo = InMemKeyInfo
-  { lastUsed :: UTCTime,
-    cachedValue :: InMemValue,
-    -- | Size of the value's JSON encoding, measured once when it was cached
-    -- (the encoding itself is not kept).
-    cacheDataSize :: Bytes,
-    createdAt :: UTCTime,
-    ttlInSeconds :: Seconds
+  { -- | refreshed at most once per 10 s per key; drives LRU eviction
+    lastUsed :: !Word64,
+    -- | points into a compact region (see Kernel.Storage.InMem.Arena) unless
+    -- 'arenaId' is -1
+    cachedValue :: !InMemValue,
+    -- | exact bytes the value occupies in its arena; for a value kept on the
+    -- heap (arenaId -1), the length of its JSON encoding as before
+    cacheDataSize :: !Bytes,
+    expiresAt :: !Word64,
+    ttlInSeconds :: !Seconds,
+    -- | the arena holding the value, or -1 if it could not be compacted
+    arenaId :: !Int,
+    -- | identity of this write, so arena defragmentation never overwrites a
+    -- newer value for the same key
+    entryGen :: !Int
   }
 
 data InMemCacheInfo = InMemCacheInfo
   { cache :: HashMap Text InMemKeyInfo,
-    cacheSize :: Bytes,
+    -- | strict: a lazy running sum built a chain of thunks, one per insert
+    cacheSize :: !Bytes,
     createdAt :: UTCTime
   }
 
@@ -88,6 +101,9 @@ data InMemEnv = InMemEnv
   { enableInMem :: Bool,
     maxInMemSize :: Bytes,
     inMemHashMap :: IORef InMemCacheInfo,
+    -- | where cached values live; outside the GC's traversal
+    inMemArenas :: Arenas,
+    inMemEntryGen :: IORef Int,
     inMemSidecarEnv :: Maybe InMemSidecarEnv,
     inMemManagementToken :: Maybe Text,
     inMemServiceName :: Maybe Text
