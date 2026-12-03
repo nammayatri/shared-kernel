@@ -46,12 +46,13 @@ module Kernel.Storage.InMem.Arena
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar)
-import Control.Exception (CompactionFailed, try)
+import Control.Monad (unless)
+import Control.Exception (CompactionFailed, SomeException, fromException, throwIO, try)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.Text as T
-import GHC.Compact (Compact, compactAdd, compactSized, getCompact)
+import GHC.Compact (Compact, compactAdd, compactSized, getCompact, inCompact)
 import GHC.Exts (Ptr (..), anyToAddr#)
 import GHC.IO (IO (..))
 import Prelude
@@ -72,7 +73,16 @@ arenaBlockBytes = 512 * 1024
 defragBelowLiveFraction :: Double
 defragBelowLiveFraction = 0.5
 
-data Cur = Cur {curId :: !Int, curCompact :: !(Compact ()), curUsed :: !Int}
+data Cur = Cur
+  { curId :: !Int,
+    curCompact :: !(Compact ()),
+    -- | address of a value inside this arena (compact regions never move).
+    -- Sizes are always measured through it, never through a value: compactAdd
+    -- may return one that lives outside the arena (see 'place'), and the
+    -- optimiser may re-box a value held in a strict field.
+    curProbe :: !(Ptr ()),
+    curUsed :: !Int
+  }
 
 data Arenas = Arenas
   { -- | False under +RTS --nonmoving-gc: every value then stays on the heap.
@@ -84,19 +94,25 @@ data Arenas = Arenas
     sealed :: !(IORef (IM.IntMap Int))
   }
 
--- | Exact bytes used so far by the arena containing this compacted value.
-usedBytesOf :: a -> IO Int
-usedBytesOf x = do
-  p <- IO (\s -> case anyToAddr# x s of (# s', a #) -> (# s', Ptr a #))
-  fromIntegral <$> c_usedBytes p
+-- | Exact bytes used so far by an arena, through the address of a value
+-- inside it. The address MUST be inside a compact region: the C side reads
+-- its block descriptor.
+usedBytesAt :: Ptr () -> IO Int
+usedBytesAt p = fromIntegral <$> c_usedBytes p
+
+addressOf :: a -> IO (Ptr ())
+addressOf x = IO (\s -> case anyToAddr# x s of (# s', a #) -> (# s', Ptr a #))
 
 newCur :: Int -> IO Cur
 newCur i = do
   cmp <- compactSized arenaBlockBytes False ()
-  -- a heap-allocated probe, so there is a pointer inside the arena to measure from
+  -- a heap-allocated Text, so the arena holds a value to measure through
   probe <- compactAdd cmp (T.pack ("inmem-arena-" <> show i))
   let !x = getCompact probe
-  Cur i cmp <$> usedBytesOf x
+  inside <- inCompact cmp x
+  unless inside $ ioError (userError "Kernel.Storage.InMem.Arena: probe is not inside its arena")
+  p <- addressOf x
+  Cur i cmp p <$> usedBytesAt p
 
 newArenas :: IO Arenas
 newArenas = do
@@ -105,18 +121,24 @@ newArenas = do
 
 -- | Deep-copy a value into the current arena, sealing it first if it is full.
 -- Returns the value as it lives in the arena, the arena id and the exact
--- bytes it took. 'Nothing' if arenas are off (nonmoving GC) or the value
--- cannot be compacted (it contains functions, mutable references or pinned
--- byte arrays such as a strict ByteString); the caller then keeps it on the
--- ordinary heap.
+-- bytes it took. 'Nothing' means the caller keeps the value on the ordinary
+-- heap: arenas are off (nonmoving GC), the value cannot be compacted (it
+-- contains functions, mutable references or pinned byte arrays such as a
+-- strict ByteString), or the value is a static constructor (Nothing, [],
+-- (), True, ...) that costs the GC nothing anyway.
 -- Any other exception from forcing the value propagates, as it would have
 -- from the JSON encode this replaces.
 placeValue :: Arenas -> a -> IO (Maybe (a, Int, Int))
 placeValue arenas v
   | not (enabled arenas) = pure Nothing
-  | otherwise = either (\(_ :: CompactionFailed) -> Nothing) Just <$> try (place arenas v)
+  | otherwise =
+    place arenas v >>= \case
+      Right placed -> pure placed
+      Left e
+        | Just (_ :: CompactionFailed) <- fromException e -> pure Nothing
+        | otherwise -> throwIO e
 
-place :: Arenas -> a -> IO (a, Int, Int)
+place :: Arenas -> a -> IO (Either SomeException (Maybe (a, Int, Int)))
 place arenas v = modifyMVar (current arenas) $ \c0 -> do
   c <-
     if curUsed c0 >= arenaLimitBytes
@@ -124,20 +146,33 @@ place arenas v = modifyMVar (current arenas) $ \c0 -> do
         atomicModifyIORef' (sealed arenas) (\s -> (IM.insert (curId c0) (curUsed c0) s, ()))
         newCur (curId c0 + 1)
       else pure c0
-  cv <- compactAdd (curCompact c) v
-  let !x = getCompact cv
-  u <- usedBytesOf x
-  pure (c {curUsed = u}, (x, curId c, u - curUsed c))
+  r <- try (compactAdd (curCompact c) v)
+  -- Measured through the arena's own probe, never through the result:
+  -- compactAdd returns a static constructor (Nothing, [], ...) as-is, outside
+  -- any arena. Measured on failure too, because compactAdd may have copied
+  -- part of the value before raising, and those bytes must count towards
+  -- sealing the arena.
+  u <- usedBytesAt (curProbe c)
+  let c' = c {curUsed = u}
+  case r of
+    Left e -> pure (c', Left e)
+    Right cv -> do
+      let !x = getCompact cv
+      inside <- inCompact (curCompact c) x
+      pure (c', Right (if inside then Just (x, curId c, u - curUsed c) else Nothing))
 
--- | Given the live bytes per arena (summed from the index), returns the
--- sealed arenas with no live entries (to forget, no copying) and those under
--- the defrag threshold (whose live entries should be re-placed).
+-- | Given the live bytes of the entries referencing each arena (summed from
+-- the index; an arena with no referencing entry is absent), returns the
+-- sealed arenas that no entry references (to forget, no copying) and those
+-- under the defrag threshold (whose entries should be re-placed).
+-- Emptiness is decided by reference, not by bytes: an entry that reused a
+-- value already in the arena (an inner cache hit returned by an outer cache's
+-- fn) is recorded with 0 bytes but still keeps the arena alive.
 planReclaim :: Arenas -> IM.IntMap Int -> IO ([Int], IS.IntSet)
 planReclaim arenas liveBy = do
   s <- readIORef (sealed arenas)
-  let liveOf a = IM.findWithDefault 0 a liveBy
-      empty_ = [a | a <- IM.keys s, liveOf a == 0]
-      sparse = IS.fromList [a | (a, total) <- IM.toList s, let l = liveOf a, l > 0, fromIntegral l < defragBelowLiveFraction * fromIntegral total]
+  let empty_ = [a | a <- IM.keys s, not (a `IM.member` liveBy)]
+      sparse = IS.fromList [a | (a, total) <- IM.toList s, Just l <- [IM.lookup a liveBy], fromIntegral l < defragBelowLiveFraction * fromIntegral total]
   pure (empty_, sparse)
 
 -- | Stop tracking these sealed arenas. Once no entry points into one, the
