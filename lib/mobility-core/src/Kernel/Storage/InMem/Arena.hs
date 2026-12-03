@@ -46,8 +46,8 @@ module Kernel.Storage.InMem.Arena
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar)
-import Control.Monad (unless)
 import Control.Exception (CompactionFailed, SomeException, fromException, throwIO, try)
+import Control.Monad (unless)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
