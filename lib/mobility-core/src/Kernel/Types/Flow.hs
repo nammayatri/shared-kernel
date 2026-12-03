@@ -219,11 +219,13 @@ instance {-# OVERLAPPABLE #-} IOLogging.HasLog r => Log (FlowR r) where
       Nothing -> action
       Just profiler -> do
         t0 <- liftIO IOP.nowMs
+        a0 <- liftIO $ IOP.allocCounter profiler -- Nothing unless IO_MEMPROFILE_DIR is set
         res <- action
+        a1 <- liftIO $ IOP.allocCounter profiler
         t1 <- liftIO IOP.nowMs
         tid <- liftIO myThreadId
         liftIO . IOP.recordIOEvent profiler $
-          IOP.IOProfEvent "logical" kind op target t0 t1 (show tid) Nothing True
+          IOP.IOProfEvent "logical" kind op target t0 t1 (show tid) Nothing True (IOP.allocBetween a0 a1)
         pure res
 
 instance MonadTime (FlowR r) where
@@ -381,7 +383,8 @@ profileFork tag child =
             tid <- liftIO myThreadId
             now <- liftIO IOP.nowMs
             liftIO . IOP.recordIOEvent profiler $
-              IOP.IOProfEvent "meta" "fork" "start" tag now now (show tid) (Just (show parentTid)) True
+              IOP.IOProfEvent "meta" "fork" "start" tag now now (show tid) (Just (show parentTid)) True Nothing
             child
         )
-          `C.finally` liftIO (IOP.forkFinished profiler)
+          -- the fork's allocation line must be written before 'forkFinished', which may close the file
+          `C.finally` liftIO (IOP.recordForkEnd profiler tag >> IOP.forkFinished profiler)
