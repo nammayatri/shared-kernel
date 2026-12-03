@@ -13,7 +13,6 @@
 -}
 module Kernel.Types.CacheFlow where
 
-import qualified Data.ByteString.Lazy as BSL
 import EulerHS.Prelude
 import Kernel.Prelude
 import Kernel.Storage.Hedis (HedisFlow)
@@ -30,13 +29,22 @@ type HasCacheConfig r = HasField "cacheConfig" r CacheConfig
 
 type Bytes = Integer
 
+-- | A cached value together with the dictionaries needed to read it back
+-- ('Typeable', for a checked 'Data.Typeable.cast') and to render it for the
+-- management inspection endpoint ('ToJSON', encoded on demand).
+--
+-- Do not store an encoded copy (e.g. a 'ByteString' of the JSON) next to the
+-- value: once anything forces it, every entry keeps its full JSON alive for
+-- the whole TTL, roughly doubling the cache's share of the live heap that
+-- every major GC has to copy.
+data InMemValue where
+  InMemValue :: (Typeable a, ToJSON a) => a -> InMemValue
+
 data InMemKeyInfo = InMemKeyInfo
   { lastUsed :: UTCTime,
-    cachedData :: Any,
-    -- | Lazy-encoded JSON of the cached value, used by the management
-    -- inspection endpoint. Decoded on demand to avoid keeping a parsed
-    -- 'Value' in memory.
-    cachedJson :: BSL.ByteString,
+    cachedValue :: InMemValue,
+    -- | Size of the value's JSON encoding, measured once when it was cached
+    -- (the encoding itself is not kept).
     cacheDataSize :: Bytes,
     createdAt :: UTCTime,
     ttlInSeconds :: Seconds
