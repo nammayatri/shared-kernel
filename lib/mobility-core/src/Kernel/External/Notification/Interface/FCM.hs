@@ -223,6 +223,7 @@ interfaceCategoryToFCMNotificationType = \case
   Interface.DRIVER_STARTED_RETURN_TRIP -> FCM.DRIVER_STARTED_RETURN_TRIP
   Interface.SHARED_CAB_ALLOCATION -> FCM.SHARED_CAB_ALLOCATION
   Interface.DEMAND_HOTSPOT_NUDGE -> FCM.DEMAND_HOTSPOT_NUDGE
+  Interface.EARLY_RIDE_END_SAFETY_CHECK -> FCM.EARLY_RIDE_END_SAFETY_CHECK
 
 interfaceShowNotificationToFCMShowNotification :: Interface.ShowNotification -> FCM.FCMShowNotification
 interfaceShowNotificationToFCMShowNotification = \case
