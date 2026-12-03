@@ -12,8 +12,6 @@
   General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
 -}
 {-# LANGUAGE DerivingStrategies #-}
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
 -- | JOSE: JWS signing and JWE encryption, in the nested arrangement banks commonly require --
 -- sign the plaintext, then encrypt the signature envelope.
@@ -21,17 +19,24 @@
 -- Deliberately not placed under any one partner: this is standard JOSE and more than one
 -- integration uses it.
 --
--- Supports exactly one algorithm per layer, because supporting more means negotiating, and
--- algorithm negotiation is how @alg: none@ gets accepted:
+-- Supports a small, closed set of algorithms, and never negotiates: the caller names the
+-- algorithm it expects and anything else in a header is refused, because algorithm
+-- negotiation is how @alg: none@ gets accepted:
 --
 --   * JWS: @RS256@ (RSASSA-PKCS1-v1_5 with SHA-256)
---   * JWE: @RSA-OAEP-256@ key wrapping with @A256GCM@ content encryption
+--   * JWE key wrapping: @RSA-OAEP-256@
+--   * JWE content encryption: @A256GCM@ (the default) or @A128CBC-HS256@
+--
+-- 'encryptJWE' / 'decryptJWE' use @RSA-OAEP-256@ + @A256GCM@. Partners that mandate
+-- @A128CBC-HS256@ encrypt with 'encryptJWEWith'; decryption supports only @A256GCM@.
 module Kernel.Utils.Jose
   ( JoseError (..),
+    JweContentEnc (..),
     signJWS,
     verifyJWS,
     encryptJWE,
     decryptJWE,
+    encryptJWEWith,
     kidOf,
     parseRsaPublicKeyPem,
     parseRsaPrivateKeyPem,
@@ -43,9 +48,11 @@ where
 
 import qualified Crypto.Cipher.AES as Cipher
 import qualified Crypto.Cipher.Types as Cipher
+import qualified Crypto.Data.Padding as Padding
 import qualified Crypto.Error as CE
 import Crypto.Hash (Digest, hashWith)
 import Crypto.Hash.Algorithms (SHA256 (..))
+import qualified Crypto.MAC.HMAC as HMAC
 import qualified Crypto.PubKey.RSA as RSA
 import qualified Crypto.PubKey.RSA.OAEP as OAEP
 import qualified Crypto.PubKey.RSA.PKCS15 as PKCS15
@@ -59,6 +66,7 @@ import qualified Data.Aeson.KeyMap as AKM
 import qualified Data.ByteArray as BA
 import Data.ByteArray.Encoding (Base (Base64URLUnpadded), convertFromBase, convertToBase)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as C8
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.PEM as PEM
@@ -75,6 +83,19 @@ data JoseError
   | KeyParseFailed Text
   | Base64DecodeFailed Text
   deriving stock (Show, Eq, Generic)
+
+-- | JWE content encryption algorithm. The content key is always wrapped with @RSA-OAEP-256@.
+data JweContentEnc
+  = -- | AES-256 in GCM mode, 96-bit IV, 128-bit tag.
+    A256GCM
+  | -- | AES-128-CBC with HMAC-SHA-256 truncated to 128 bits (RFC 7518 §5.2.3).
+    A128CBC_HS256
+  deriving stock (Show, Eq, Generic)
+
+jweContentEncName :: JweContentEnc -> Text
+jweContentEncName = \case
+  A256GCM -> "A256GCM"
+  A128CBC_HS256 -> "A128CBC-HS256"
 
 --------------------------------------------------------------------------------
 -- base64url, no padding
@@ -176,25 +197,12 @@ jwsHeader :: Text -> A.Value
 jwsHeader kid = A.object ["typ" A..= ("JWT" :: Text), "alg" A..= ("RS256" :: Text), "kid" A..= kid]
 
 --------------------------------------------------------------------------------
--- JWE (RSA-OAEP-256 + A256GCM)
+-- JWE
 --------------------------------------------------------------------------------
 
--- | Encrypt a payload, producing a compact JWE of five parts:
--- @header.encryptedKey.iv.ciphertext.tag@.
---
--- The AAD is the ASCII of the base64url protected header, per RFC 7516 -- not the decoded
--- header, which is the usual way this is got wrong.
+-- | Encrypt a payload with the default algorithms (@RSA-OAEP-256@ + @A256GCM@).
 encryptJWE :: (MonadRandom m) => RSA.PublicKey -> Text -> BS.ByteString -> m (Either JoseError Text)
-encryptJWE pub kid plaintext = do
-  cek <- getRandomBytes 32 :: (MonadRandom m) => m BS.ByteString
-  iv <- getRandomBytes 12 :: (MonadRandom m) => m BS.ByteString
-  eWrapped <- OAEP.encrypt oaepParams pub cek
-  pure $ do
-    wrapped <- mapLeft (const $ EncryptionFailed "key wrap") eWrapped
-    let header = b64u . BL.toStrict . A.encode $ jweHeader kid
-    (ct, tag) <- gcmEncrypt cek iv header plaintext
-    pure . decodeUtf8 $
-      header <> "." <> b64u wrapped <> "." <> b64u iv <> "." <> b64u ct <> "." <> b64u tag
+encryptJWE = encryptJWEWith A256GCM
 
 -- | Decrypt a compact JWE. The key is unwrapped with RSA blinding, like signing in 'signJWS'.
 decryptJWE :: (MonadRandom m) => RSA.PrivateKey -> Text -> m (Either JoseError BS.ByteString)
@@ -215,11 +223,57 @@ decryptJWE priv compact =
             gcmDecrypt cek ivRaw header ctRaw tagRaw
     _ -> pure . Left $ MalformedCompact "expected five dot-separated JWE parts"
 
-jweHeader :: Text -> A.Value
-jweHeader kid = A.object ["alg" A..= ("RSA-OAEP-256" :: Text), "enc" A..= ("A256GCM" :: Text), "kid" A..= kid]
+-- | Encrypt a payload, producing a compact JWE of five parts:
+-- @header.encryptedKey.iv.ciphertext.tag@.
+--
+-- The AAD is the ASCII of the base64url protected header, per RFC 7516 -- not the decoded
+-- header, which is the usual way this is got wrong.
+encryptJWEWith :: (MonadRandom m) => JweContentEnc -> RSA.PublicKey -> Text -> BS.ByteString -> m (Either JoseError Text)
+encryptJWEWith enc pub kid plaintext = do
+  cek <- getRandomBytes (cekLength enc) :: (MonadRandom m) => m BS.ByteString
+  iv <- getRandomBytes (ivLength enc) :: (MonadRandom m) => m BS.ByteString
+  eWrapped <- wrapKey pub cek
+  pure $ do
+    wrapped <- eWrapped
+    let header = b64u . BL.toStrict . A.encode $ jweHeader enc kid
+    (ct, tag) <- contentEncrypt enc cek iv header plaintext
+    pure . decodeUtf8 $
+      header <> "." <> b64u wrapped <> "." <> b64u iv <> "." <> b64u ct <> "." <> b64u tag
+
+jweHeader :: JweContentEnc -> Text -> A.Value
+jweHeader enc kid = A.object ["alg" A..= ("RSA-OAEP-256" :: Text), "enc" A..= jweContentEncName enc, "kid" A..= kid]
+
+--------------------------------------------------------------------------------
+-- key wrapping
+--------------------------------------------------------------------------------
+
+-- | @RSA-OAEP-256@: RSAES-OAEP with SHA-256 and MGF1-SHA-256.
+wrapKey :: (MonadRandom m) => RSA.PublicKey -> BS.ByteString -> m (Either JoseError BS.ByteString)
+wrapKey pub cek = mapLeft (const $ EncryptionFailed "key wrap") <$> OAEP.encrypt oaepParams pub cek
 
 oaepParams :: OAEP.OAEPParams SHA256 BS.ByteString BS.ByteString
 oaepParams = OAEP.defaultOAEPParams SHA256
+
+--------------------------------------------------------------------------------
+-- content encryption
+--------------------------------------------------------------------------------
+
+-- | Content key length in bytes: 32 for both. For @A128CBC-HS256@ that is the 16-byte MAC key
+-- and the 16-byte AES key concatenated.
+cekLength :: JweContentEnc -> Int
+cekLength = \case
+  A256GCM -> 32
+  A128CBC_HS256 -> 32
+
+ivLength :: JweContentEnc -> Int
+ivLength = \case
+  A256GCM -> 12
+  A128CBC_HS256 -> 16
+
+contentEncrypt :: JweContentEnc -> BS.ByteString -> BS.ByteString -> BS.ByteString -> BS.ByteString -> Either JoseError (BS.ByteString, BS.ByteString)
+contentEncrypt = \case
+  A256GCM -> gcmEncrypt
+  A128CBC_HS256 -> cbcHsEncrypt
 
 gcmEncrypt :: BS.ByteString -> BS.ByteString -> BS.ByteString -> BS.ByteString -> Either JoseError (BS.ByteString, BS.ByteString)
 gcmEncrypt cek iv aad plaintext = do
@@ -249,6 +303,33 @@ initGcm cek iv = do
 
 toJose :: Text -> CE.CryptoFailable a -> Either JoseError a
 toJose what = CE.onCryptoFailure (const . Left $ DecryptionFailed what) Right
+
+-- | @A128CBC-HS256@, RFC 7518 §5.2.2.1 / §5.2.3: the first 16 bytes of the CEK are the
+-- HMAC-SHA-256 key, the last 16 the AES-128 key; the tag is the first 16 bytes of
+-- @HMAC(AAD || IV || ciphertext || AL)@, where @AL@ is the AAD length in /bits/ as a 64-bit
+-- big-endian integer.
+cbcHsEncrypt :: BS.ByteString -> BS.ByteString -> BS.ByteString -> BS.ByteString -> Either JoseError (BS.ByteString, BS.ByteString)
+cbcHsEncrypt cek iv aad plaintext = do
+  let (macKey, encKey) = BS.splitAt 16 cek
+  ct <- mapLeft asEncryptionError (aesCbcEncrypt encKey iv (Padding.pad (Padding.PKCS7 16) plaintext))
+  pure (ct, cbcHsTag macKey aad iv ct)
+  where
+    asEncryptionError = \case
+      DecryptionFailed what -> EncryptionFailed what
+      other -> other
+
+cbcHsTag :: BS.ByteString -> BS.ByteString -> BS.ByteString -> BS.ByteString -> BS.ByteString
+cbcHsTag macKey aad iv ct = BS.take 16 $ BA.convert (HMAC.hmac macKey macInput :: HMAC.HMAC SHA256)
+  where
+    macInput = aad <> iv <> ct <> al
+    al = BL.toStrict . BB.toLazyByteString . BB.word64BE . fromIntegral $ BS.length aad * 8
+
+-- | AES-128-CBC encryption of already padded input.
+aesCbcEncrypt :: BS.ByteString -> BS.ByteString -> BS.ByteString -> Either JoseError BS.ByteString
+aesCbcEncrypt encKey iv input = do
+  cipher <- toJose "cipher init" (Cipher.cipherInit encKey :: CE.CryptoFailable Cipher.AES128)
+  ivT <- maybe (Left $ DecryptionFailed "iv length") Right (Cipher.makeIV iv)
+  pure $ Cipher.cbcEncrypt cipher ivT input
 
 --------------------------------------------------------------------------------
 -- header assertions

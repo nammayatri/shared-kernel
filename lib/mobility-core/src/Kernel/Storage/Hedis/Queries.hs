@@ -1310,11 +1310,34 @@ xPendingSummary key groupName = do
   migrating <- asks (.hedisMigrationStage)
   eitherRes <-
     if migrating
-      then withTimeRedis "RedisStandalone" "xPendingSummary" $ withTryCatch "xPendingSummary" (runWithPrefix' key $ \prefKey -> Hedis.xpendingSummary prefKey (cs groupName) Nothing)
-      else withTimeRedis "RedisCluster" "xPendingSummary" $ withTryCatch "xPendingSummary" (runWithPrefix key $ \prefKey -> Hedis.xpendingSummary prefKey (cs groupName) Nothing)
+      then withTimeRedis "RedisStandalone" "xPendingSummary" $ withTryCatch "xPendingSummary" (runWithPrefix' key $ \prefKey -> sendXPendingSummary prefKey)
+      else withTimeRedis "RedisCluster" "xPendingSummary" $ withTryCatch "xPendingSummary" (runWithPrefix key $ \prefKey -> sendXPendingSummary prefKey)
   case eitherRes of
     Left err -> logTagInfo "ERROR_WHILE_xPendingSummary" (show err) $> Nothing
     Right res -> pure (Just res)
+  where
+    sendXPendingSummary :: BS.ByteString -> Redis (Either Reply XPendingSummaryResponse)
+    sendXPendingSummary prefKey = (>>= decodeXPendingSummary) <$> Hedis.sendRequest ["XPENDING", prefKey, cs groupName]
+
+decodeXPendingSummary :: Reply -> Either Reply XPendingSummaryResponse
+decodeXPendingSummary (Hedis.MultiBulk (Just [Hedis.Integer total, smallest, largest, consumers])) = do
+  perConsumer <- case consumers of
+    Hedis.MultiBulk Nothing -> Right []
+    Hedis.MultiBulk (Just entries) -> mapM decodeConsumer entries
+    other -> Left other
+  pure
+    XPendingSummaryResponse
+      { numPendingMessages = total,
+        smallestPendingMessageId = bulkOrEmpty smallest,
+        largestPendingMessageId = bulkOrEmpty largest,
+        numPendingMessagesByconsumer = perConsumer
+      }
+  where
+    bulkOrEmpty (Hedis.Bulk (Just bs)) = bs
+    bulkOrEmpty _ = ""
+    decodeConsumer (Hedis.MultiBulk (Just [consumerName, pendingCount])) = (,) <$> Hedis.decode consumerName <*> Hedis.decode pendingCount
+    decodeConsumer other = Left other
+decodeXPendingSummary other = Left other
 
 xPendingDetail ::
   (HedisFlow m env, TryException m) =>

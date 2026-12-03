@@ -45,7 +45,9 @@ data StripeCfg = StripeCfg
     useDomainOffers :: Maybe Bool,
     statementDescriptor :: Maybe Text,
     requestIncrementalAuthorization :: Maybe Text,
-    legalEntityName :: Maybe Text
+    legalEntityName :: Maybe Text,
+    publishableKey :: Maybe Text,
+    publishableKeyVersion :: Maybe Int
   }
   deriving stock (Show, Generic)
   deriving anyclass (FromJSON, ToJSON)

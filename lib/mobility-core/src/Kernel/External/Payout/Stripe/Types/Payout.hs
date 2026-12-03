@@ -146,9 +146,17 @@ data PayoutObject = PayoutObject
     statement_descriptor :: Maybe Text,
     metadata :: Maybe Metadata,
     failure_code :: Maybe Text,
-    failure_message :: Maybe Text
+    failure_message :: Maybe Text,
+    trace_id :: Maybe PayoutTraceId
   }
   deriving (Show, Generic)
+
+data PayoutTraceId = PayoutTraceId
+  { status :: Maybe Text,
+    value :: Maybe Text
+  }
+  deriving stock (Show, Generic)
+  deriving anyclass (FromJSON, ToJSON, ToSchema)
 
 instance FromJSON PayoutObject where
   parseJSON = genericParseJSON stripPrefixUnderscoreIfAny

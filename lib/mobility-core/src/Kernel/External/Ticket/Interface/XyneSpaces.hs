@@ -76,6 +76,7 @@ import Kernel.External.Ticket.XyneSpaces.Config
 import qualified Kernel.External.Ticket.XyneSpaces.Conversation as XC
 import qualified Kernel.External.Ticket.XyneSpaces.Flow as XF
 import qualified Kernel.External.Ticket.XyneSpaces.Types as Xyne
+import qualified Kernel.External.Ticket.XyneSpaces.Types as XyneListTicketsReq (XyneListTicketsReq (..))
 import Kernel.Prelude
 import qualified Kernel.Tools.Metrics.CoreMetrics as Metrics
 import Kernel.Types.Common (MonadFlow)
@@ -509,7 +510,9 @@ buildCreateMetadata IT.CreateTicketReq {..} =
         subCategory >>= nonEmpty "Sub Category",
         name >>= nonEmpty "Customer Name",
         phoneNo >>= nonEmpty "Customer Phone Number",
-        xyneBotLabel >>= nonEmpty "Bot Label"
+        xyneBotLabel >>= nonEmpty "Bot Label",
+        (\rating -> ("Customer Rating", T.pack $ show rating)) <$> xyneCustomerRating,
+        xyneAirportType >>= nonEmpty "Airport Type"
       ]
         <> maybe [] rideFields rideDescription
         <> mediaField mediaFiles
@@ -625,7 +628,7 @@ listTickets ::
 listTickets config req = do
   token <- decrypt config.token
   let scopeless = isNothing req.channelId && isNothing req.projectId && maybe True null req.boardIds
-      scoped = if scopeless then (req :: Xyne.XyneListTicketsReq) {Xyne.channelId = Just config.channelId} else req
+      scoped = if scopeless then req {XyneListTicketsReq.channelId = Just config.channelId} else req
   XF.listTicketsAPI config.url token scoped
 
 -- | Full ticket detail; throws 'Kernel.Types.Error.XyneNotFound' on an

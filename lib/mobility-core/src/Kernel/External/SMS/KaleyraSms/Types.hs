@@ -1,6 +1,3 @@
-{-# LANGUAGE DeriveGeneric #-}
-{-# LANGUAGE OverloadedStrings #-}
-
 module Kernel.External.SMS.KaleyraSms.Types where
 
 import Control.Applicative ((<$>), (<|>))

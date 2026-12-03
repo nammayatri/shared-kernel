@@ -50,7 +50,8 @@ data Payout = Payout
     arrivalDate :: Maybe UTCTime,
     statementDescriptor :: Maybe Text,
     failureCode :: Maybe Text,
-    failureMessage :: Maybe Text
+    failureMessage :: Maybe Text,
+    traceId :: Maybe Text
   }
   deriving stock (Show)
 

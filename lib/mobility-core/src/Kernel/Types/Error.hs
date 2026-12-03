@@ -11,7 +11,6 @@
 
   General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
 -}
-{-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE TemplateHaskell #-}
 {-# OPTIONS_GHC -fno-warn-orphans #-}
 
@@ -26,6 +25,7 @@ import Kernel.External.SMS.MyValueFirst.Types (SubmitSmsRes, submitSmsResToText)
 import Kernel.Types.Error.BaseError
 import Kernel.Types.Error.BaseError.HTTPError
 import Kernel.Types.Error.BaseError.HTTPError.FromResponse (FromResponse (fromResponse))
+import Kernel.Utils.Redact (redactSecrets)
 import Kernel.Utils.Servant.BaseUrl
 import Network.HTTP.Types (Header, Status (statusCode))
 import Network.HTTP.Types.Header (HeaderName)
@@ -530,7 +530,7 @@ externalAPICallErrorMessage baseUrl clientErr =
     "Failure in the external API call to "
       <> showBaseUrlText baseUrl
       <> ": "
-      <> show clientErr
+      <> redactSecrets (show clientErr)
 
 data ExternalAPICallError = ExternalAPICallError
   { errCode :: Maybe Text,

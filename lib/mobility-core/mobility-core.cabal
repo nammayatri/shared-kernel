@@ -256,6 +256,7 @@ library
       Kernel.External.Payout.Interface.Stripe
       Kernel.External.Payout.Interface.Types
       Kernel.External.Payout.Juspay.Config
+      Kernel.External.Payout.Juspay.Encryption
       Kernel.External.Payout.Juspay.Flow
       Kernel.External.Payout.Juspay.Types
       Kernel.External.Payout.Juspay.Types.Payout
@@ -607,7 +608,6 @@ library
       Kernel.Types.Beckn.IndianState
       Kernel.Types.Beckn.ReqTypes
       Kernel.Types.BecknRequest
-      Kernel.Types.Cac
       Kernel.Types.Cache
       Kernel.Types.CacheFlow
       Kernel.Types.Centesimal
@@ -688,6 +688,7 @@ library
       Kernel.Utils.Monitoring.Prometheus.Servant
       Kernel.Utils.NonEmpty
       Kernel.Utils.Predicates
+      Kernel.Utils.Redact
       Kernel.Utils.Registry
       Kernel.Utils.Schema
       Kernel.Utils.Servant.API
@@ -751,7 +752,7 @@ library
       TypeSynonymInstances
       UndecidableInstances
       OverloadedRecordDot
-  ghc-options: -fwrite-ide-info -hiedir=.hie -Wall -Wcompat -Widentities -fhide-source-paths -Werror -Wwarn=ambiguous-fields
+  ghc-options: -fwrite-ide-info -hiedir=.hie -Wall -Wcompat -Widentities -fhide-source-paths -Werror
   build-depends:
       aeson
     , aeson-casing
@@ -916,7 +917,7 @@ executable master-cloud-forward-itest
       TypeSynonymInstances
       UndecidableInstances
       OverloadedRecordDot
-  ghc-options: -fwrite-ide-info -hiedir=.hie -Wall -Wcompat -Widentities -fhide-source-paths -Werror -Wwarn=ambiguous-fields
+  ghc-options: -fwrite-ide-info -hiedir=.hie -Wall -Wcompat -Widentities -fhide-source-paths -Werror
   build-depends:
       aeson
     , aeson-casing
@@ -1057,6 +1058,8 @@ test-suite mobility-core-tests
       KmsSecrets
       MorthV2CryptoTests
       MultiModalVehicleType
+      OsrmNavigationRoute
+      OsrmRoadTierTraffic
       PartialIndexTests
       Predicates
       SettlementEmail
@@ -1106,7 +1109,7 @@ test-suite mobility-core-tests
       TypeSynonymInstances
       UndecidableInstances
       OverloadedRecordDot
-  ghc-options: -fwrite-ide-info -hiedir=.hie -Wall -Wcompat -Widentities -fhide-source-paths -Werror -Wwarn=ambiguous-fields
+  ghc-options: -fwrite-ide-info -hiedir=.hie -Wall -Wcompat -Widentities -fhide-source-paths -Werror
   build-depends:
       aeson
     , aeson-casing
