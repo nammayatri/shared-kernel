@@ -46,12 +46,12 @@ module Kernel.Storage.InMem.Arena
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar)
-import Control.Exception (try)
+import Control.Exception (CompactionFailed, try)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.Text as T
-import GHC.Compact (Compact, CompactionFailed, compactAdd, compactSized, getCompact)
+import GHC.Compact (Compact, compactAdd, compactSized, getCompact)
 import GHC.Exts (Ptr (..), anyToAddr#)
 import GHC.IO (IO (..))
 import Prelude
