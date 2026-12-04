@@ -256,7 +256,6 @@ library
       Kernel.External.Payout.Interface.Stripe
       Kernel.External.Payout.Interface.Types
       Kernel.External.Payout.Juspay.Config
-      Kernel.External.Payout.Juspay.Encryption
       Kernel.External.Payout.Juspay.Flow
       Kernel.External.Payout.Juspay.Types
       Kernel.External.Payout.Juspay.Types.Payout
