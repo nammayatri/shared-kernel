@@ -814,7 +814,8 @@ data ConnectAccountReq = ConnectAccountReq
     address :: Maybe Address,
     businessType :: Maybe BusinessType,
     companyDetails :: Maybe CompanyConnectDetails,
-    returnUrlKey :: Maybe Text
+    returnUrlKey :: Maybe Text,
+    returnUrlHost :: Maybe Text
   }
   deriving stock (Show, Eq, Generic)
   deriving anyclass (FromJSON, ToJSON, ToSchema)
@@ -834,7 +835,8 @@ data ConnectAccountLinkResp = ConnectAccountLinkResp
 
 data RetryAccountLinkReq = RetryAccountLinkReq
   { accountId :: AccountId,
-    returnUrlKey :: Maybe Text
+    returnUrlKey :: Maybe Text,
+    returnUrlHost :: Maybe Text
   }
   deriving stock (Show, Eq, Generic)
   deriving anyclass (FromJSON, ToJSON, ToSchema)

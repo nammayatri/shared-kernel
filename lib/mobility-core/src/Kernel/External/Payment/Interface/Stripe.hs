@@ -60,7 +60,7 @@ createConnectAccount config req = do
               id_number = req.idNumber
             }
     void $ Stripe.createPerson url apiKey accountId personReq
-  let accountLinkReq = mkAccountLinkReq config req.returnUrlKey accountId
+  let accountLinkReq = mkAccountLinkReq config req.returnUrlKey req.returnUrlHost accountId
   accountLinkResp <- Stripe.createAccountLink url apiKey accountLinkReq
   let accountUrl = accountLinkResp.url
   let accountUrlExpiry = posixSecondsToUTCTime accountLinkResp.expires_at
@@ -163,7 +163,7 @@ retryAccountLink config req = do
   let url = config.url
   apiKey <- decrypt config.apiKey
   let accountId = req.accountId
-  let accountLinkReq = mkAccountLinkReq config req.returnUrlKey accountId
+  let accountLinkReq = mkAccountLinkReq config req.returnUrlKey req.returnUrlHost accountId
   accountLinkResp <- Stripe.createAccountLink url apiKey accountLinkReq
   let accountUrlExpiry = posixSecondsToUTCTime accountLinkResp.expires_at
   let accountUrl = accountLinkResp.url
@@ -572,18 +572,28 @@ updateAmountInPaymentIntent config paymentIntentId amount_ applicationFeeAmount 
   let req = Stripe.IncrementAuthorizationReq {..}
   void $ Stripe.incrementAuthorizationPaymentIntent url apiKey paymentIntentId req
 
-resolveReturnUrl :: StripeCfg -> Maybe Text -> BaseUrl
-resolveReturnUrl config mbKey =
-  fromMaybe config.returnUrl $ do
-    key <- mbKey
-    urls <- config.returnUrls
-    M.lookup key urls
+resolveReturnUrl :: StripeCfg -> Maybe Text -> Maybe Text -> BaseUrl
+resolveReturnUrl config mbKey mbHost =
+  onCallerHost config mbHost $
+    fromMaybe config.returnUrl $ do
+      key <- mbKey
+      urls <- config.returnUrls
+      M.lookup key urls
 
-mkAccountLinkReq :: StripeCfg -> Maybe Text -> Stripe.AccountId -> Stripe.AccountLinkReq
-mkAccountLinkReq config mbReturnUrlKey accountId =
+-- | Moves a URL onto the caller's host only when that host already appears in the Stripe config, so no other site can be reached.
+onCallerHost :: StripeCfg -> Maybe Text -> BaseUrl -> BaseUrl
+onCallerHost config mbHost url =
+  maybe url (\host -> url {baseUrlHost = host}) $ do
+    callerHost <- mbHost
+    find ((== T.toLower callerHost) . T.toLower . T.pack) configuredHosts
+  where
+    configuredHosts = baseUrlHost <$> (config.returnUrl : config.refreshUrl : maybe [] M.elems config.returnUrls)
+
+mkAccountLinkReq :: StripeCfg -> Maybe Text -> Maybe Text -> Stripe.AccountId -> Stripe.AccountLinkReq
+mkAccountLinkReq config mbReturnUrlKey mbReturnUrlHost accountId =
   let account = accountId
-      refresh_url = showBaseUrl config.refreshUrl
-      return_url = showBaseUrl $ resolveReturnUrl config mbReturnUrlKey
+      refresh_url = showBaseUrl $ onCallerHost config mbReturnUrlHost config.refreshUrl
+      return_url = showBaseUrl $ resolveReturnUrl config mbReturnUrlKey mbReturnUrlHost
       _type = Stripe.AccountOnboarding
       collection_options =
         Just $
