@@ -19,6 +19,8 @@ module Kernel.External.Verification.MorthV2.Types where
 import Data.Aeson
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Scientific (floatingOrInteger)
+import qualified Data.Text as T
 import Kernel.External.Encryption
 import Kernel.Prelude
 
@@ -99,7 +101,8 @@ data VehicleByChasiEngReqPayload = VehicleByChasiEngReqPayload
   deriving anyclass (FromJSON, ToJSON)
 
 -- | Common response shape for both vehicle lookup endpoints. @vehicleData@
--- is a @Map@ so unknown server-side keys don't break parsing.
+-- is a @Map@ of raw values so unknown keys and non-text values (e.g. the
+-- @rcPermitDetails@ array) don't break parsing.
 data VehicleDetailsResp = VehicleDetailsResp
   { success :: Maybe Bool,
     registrationNumber :: Maybe Text,
@@ -112,16 +115,38 @@ data VehicleDetailsResp = VehicleDetailsResp
     unmaskedFieldsCount :: Maybe Int,
     fieldsMasked :: Maybe [Text],
     fieldsNotMasked :: Maybe [Text],
-    vehicleData :: Maybe (Map Text Text),
+    vehicleData :: Maybe (Map Text Value),
     timestamp :: Maybe Integer
   }
   deriving stock (Show, Eq, Generic)
   deriving anyclass (FromJSON, ToJSON)
 
+data RcPermitDetail = RcPermitDetail
+  { permitKind :: Maybe Text,
+    rcPermitType :: Maybe Text,
+    rcPermitValidFrom :: Maybe Text,
+    rcPermitValidUpto :: Maybe Text
+  }
+  deriving stock (Show, Eq, Generic)
+  deriving anyclass (FromJSON, ToJSON)
+
 -- | Convenience lookup into @vehicleData@. Masked values (e.g. @\"AC**VE\"@)
--- are returned as-is; callers decide whether to strip them.
+-- are returned as-is; callers decide whether to strip them. Numbers and
+-- booleans are rendered as text; nulls, arrays and objects give 'Nothing'.
 lookupVehicleField :: Text -> VehicleDetailsResp -> Maybe Text
-lookupVehicleField k r = r.vehicleData >>= Map.lookup k
+lookupVehicleField k r = r.vehicleData >>= Map.lookup k >>= scalarToText
+
+lookupPermitDetails :: VehicleDetailsResp -> [RcPermitDetail]
+lookupPermitDetails r = case r.vehicleData >>= Map.lookup "rcPermitDetails" of
+  Just v | Success permits <- fromJSON v -> permits
+  _ -> []
+
+scalarToText :: Value -> Maybe Text
+scalarToText = \case
+  String t -> Just t
+  Number n -> Just $ either (T.pack . show) (T.pack . show) (floatingOrInteger n :: Either Double Integer)
+  Bool b -> Just $ if b then "true" else "false"
+  _ -> Nothing
 
 -- ---------------------------------------------------------------------------
 -- Driving License — POST /api/getLicenseDetails
