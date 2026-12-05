@@ -35,8 +35,7 @@ sendOTPApi ::
   PinbixSmsCfg ->
   m PinbixSmsResponse
 sendOTPApi otpSmsTemplate phoneNumber pinbixSender pinbixUserId pinbixPassword PinbixSmsCfg {..} = do
-  let encodedMsg = T.replace " " "+" otpSmsTemplate
-      eulerClient = ET.client API.pinbixSmsSendAPI
+  let eulerClient = ET.client API.pinbixSmsSendAPI
   rawRes <-
     callAPI
       url
@@ -48,7 +47,7 @@ sendOTPApi otpSmsTemplate phoneNumber pinbixSender pinbixUserId pinbixPassword P
           msgType
           output
           phoneNumber
-          encodedMsg
+          otpSmsTemplate
       )
       "sendOTPApi"
       API.pinbixSmsSendAPI
