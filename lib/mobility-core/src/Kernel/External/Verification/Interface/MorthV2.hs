@@ -17,7 +17,8 @@ module Kernel.External.Verification.Interface.MorthV2 where
 import Control.Applicative ((<|>))
 import Data.Text (pack)
 import qualified Data.Text as T
-import Data.Time.Format (defaultTimeLocale, formatTime)
+import Data.Time.Calendar (Day)
+import Data.Time.Format (defaultTimeLocale, formatTime, parseTimeM)
 import Kernel.External.Encryption (EncFlow)
 import qualified Kernel.External.Verification.Idfy.Types.Response as IdfyTypes
 import qualified Kernel.External.Verification.Interface.Types as InterfaceTypes
@@ -140,21 +141,23 @@ verifyDL cfg req = do
 toRCVerificationResponse :: InterfaceTypes.VerifyRCReq -> VehicleDetailsResp -> VT.RCVerificationResponse
 toRCVerificationResponse req resp =
   let vfield k = lookupVehicleField k resp
+      dateField k = normalizeDate <$> vfield k
       successful = fromMaybe False resp.success
+      permit = listToMaybe (lookupPermitDetails resp)
    in VT.RCVerificationResponse
         { registrationNumber = resp.registrationNumber <|> Just req.rcNumber,
-          registrationDate = vfield "rcRegnDt", -- consent-gated
-          fitnessUpto = vfield "rcFitUpto",
-          insuranceValidity = vfield "rcInsuranceUpto",
+          registrationDate = dateField "rcRegnDt", -- consent-gated
+          fitnessUpto = dateField "rcFitUpto",
+          insuranceValidity = dateField "rcInsuranceUpto",
           vehicleClass = vfield "rcVhClassDesc",
           vehicleCategory = vfield "rcVhClassDesc",
           seatingCapacity = toJSON <$> (readMaybe . T.unpack =<< vfield "rcSeatCap" :: Maybe Int),
           manufacturer = vfield "rcMakerDesc",
-          permitValidityFrom = vfield "rcPermitValidFrom", -- consent-gated
-          permitValidityUpto = vfield "rcPermitValidUpto", -- consent-gated
-          pucValidityUpto = vfield "rcPuccUpto",
+          permitValidityFrom = dateField "rcPermitValidFrom" <|> (normalizeDate <$> (permit >>= (.rcPermitValidFrom))),
+          permitValidityUpto = dateField "rcPermitValidUpto" <|> (normalizeDate <$> (permit >>= (.rcPermitValidUpto))),
+          pucValidityUpto = dateField "rcPuccUpto",
           manufacturerModel = vfield "rcMakerModel",
-          mYManufacturing = vfield "rcManuMonthYr",
+          mYManufacturing = normalizeMonthYear <$> vfield "rcManuMonthYr",
           color = vfield "rcColor",
           fuelType = vfield "rcFuelDesc",
           bodyType = vfield "rcBodyTypeDesc",
@@ -168,6 +171,19 @@ toRCVerificationResponse req resp =
     parseVehicleType "T" = Just VT.Transport
     parseVehicleType "N" = Just VT.NonTransport
     parseVehicleType _ = Nothing
+
+-- | MoRTH sends dates as @06-Mar-2020@ and month-year as @1/2004@; callers
+-- expect @2020-03-06@ and @2004-01@. Unparseable values pass through unchanged.
+normalizeDate :: Text -> Text
+normalizeDate = reformatWith ["%-d-%b-%Y", "%-d/%-m/%Y", "%Y-%-m-%-d"] "%Y-%m-%d"
+
+normalizeMonthYear :: Text -> Text
+normalizeMonthYear = reformatWith ["%-m/%Y", "%b-%Y", "%Y-%-m"] "%Y-%m"
+
+reformatWith :: [String] -> String -> Text -> Text
+reformatWith inFormats outFormat t =
+  maybe t (T.pack . formatTime defaultTimeLocale outFormat) $
+    listToMaybe (mapMaybe (\f -> parseTimeM True defaultTimeLocale f (T.unpack t) :: Maybe Day) inFormats)
 
 -- | Map @drivingLicenseData@ into 'DLVerificationOutputInterface'.
 -- @classOfVehicleDetails@ arrives comma-separated with long-form class
