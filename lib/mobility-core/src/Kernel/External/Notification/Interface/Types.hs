@@ -149,6 +149,7 @@ data Category
   | SHARED_CAB_ALLOCATION
   | DEMAND_HOTSPOT_NUDGE
   | EARLY_RIDE_END_SAFETY_CHECK
+  | BUS_REMINDER
   deriving (Show, Eq, Read, Generic, Ord, ToSchema, ToJSON, FromJSON)
 
 $(mkBeamInstancesForEnum ''Category)
