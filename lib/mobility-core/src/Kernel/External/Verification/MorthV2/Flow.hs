@@ -180,9 +180,9 @@ classify apiKey body label =
       Left err -> throwError (MorthV2UnexpectedResponse label ("decryption failed: " <> DT.pack (show err)))
       Right pt -> case eitherDecodeStrict' pt of
         Right a -> pure a
-        Left _ -> case eitherDecodeStrict' pt :: Either String T.PlainError of
+        Left decodeErr -> case eitherDecodeStrict' pt :: Either String T.PlainError of
           Right pe -> throwError (plainErrorToMorthV2 pe)
-          Left err -> throwError (MorthV2UnexpectedResponse label ("decrypted body did not parse: " <> DT.pack err))
+          Left _ -> throwError (MorthV2UnexpectedResponse label ("decrypted body did not parse: " <> DT.pack decodeErr))
     Ae.Error _ -> case fromJSON body :: Ae.Result T.PlainError of
       Ae.Success pe -> throwError (plainErrorToMorthV2 pe)
       Ae.Error _ -> case fromJSON body of
