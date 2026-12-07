@@ -111,17 +111,19 @@ nowMs :: IO Double
 nowMs = (\t -> realToFrac t * 1000) <$> getPOSIXTime
 
 -- | What the environment asks for: the directory and the 'ProfileMode'.
--- @IO_MEMPROFILE_DIR@ wins when both variables are set. The environment is read once, on first use,
--- so a request with both variables unset costs one pattern match and nothing else.
+-- @IO_MEMPROFILE_DIR@ wins when both variables are set. A variable set to the empty string counts as
+-- unset, so an empty @IO_MEMPROFILE_DIR@ neither overrides @IO_PROFILE_DIR@ nor points the files at @/@.
+-- The environment is read once, on first use, so a request with both variables unset costs one
+-- pattern match and nothing else.
 {-# NOINLINE profileSwitch #-}
 profileSwitch :: Maybe (FilePath, ProfileMode)
 profileSwitch = unsafePerformIO $ do
   memDir <- lookupEnv "IO_MEMPROFILE_DIR"
   ioDir <- lookupEnv "IO_PROFILE_DIR"
   pure $ case (memDir, ioDir) of
-    (Just dir, _) -> Just (dir, IOAndMemory)
-    (Nothing, Just dir) -> Just (dir, IOOnly)
-    (Nothing, Nothing) -> Nothing
+    (Just dir@(_ : _), _) -> Just (dir, IOAndMemory)
+    (_, Just dir@(_ : _)) -> Just (dir, IOOnly)
+    _ -> Nothing
 
 -- | The profiler the environment asks for, for one request/job: 'Nothing' when neither
 -- @IO_PROFILE_DIR@ (IO calls and times) nor @IO_MEMPROFILE_DIR@ (the same plus bytes allocated per
