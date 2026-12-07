@@ -18,7 +18,6 @@
 module Kernel.Tools.IOProfiler
   ( IOProfiler,
     IOProfEvent (..),
-    newIOProfiler,
     newIOProfilerFromEnv,
     profilerSink,
     recordIOEvent,
@@ -127,7 +126,7 @@ profileSwitch = unsafePerformIO $ do
 newIOProfilerFromEnv :: Text -> Text -> (Text -> IO ()) -> IO (Maybe IOProfiler)
 newIOProfilerFromEnv reqId reqUrl logSummary = case profileSwitch of
   Nothing -> pure Nothing
-  Just (dir, measureAlloc) -> newProfiler measureAlloc dir reqId reqUrl logSummary
+  Just (dir, measureAlloc) -> newIOProfiler measureAlloc dir reqId reqUrl logSummary
 
 -- | Reads the current thread's allocation counter, or 'Nothing' when this profiler does not measure
 -- memory (the usual case: no counter is touched). The counter starts at 0 for a new thread and goes
@@ -143,13 +142,10 @@ allocBetween before after = (-) <$> before <*> after
 
 -- | Creates the profiler for one request/job, or 'Nothing' if its file cannot be set up (unwritable
 -- directory, ...): profiling must never stop the request it observes, so the caller just carries on
--- without one. Any handle opened before a failure is closed again. Never measures memory; use
--- 'newIOProfilerFromEnv' for that.
-newIOProfiler :: FilePath -> Text -> Text -> (Text -> IO ()) -> IO (Maybe IOProfiler)
-newIOProfiler = newProfiler False
-
-newProfiler :: Bool -> FilePath -> Text -> Text -> (Text -> IO ()) -> IO (Maybe IOProfiler)
-newProfiler measureAlloc dir reqId reqUrl logSummary = (Just <$> acquire) `catchAny` \_ -> pure Nothing
+-- without one. Any handle opened before a failure is closed again. The 'Bool' says whether to also
+-- measure memory.
+newIOProfiler :: Bool -> FilePath -> Text -> Text -> (Text -> IO ()) -> IO (Maybe IOProfiler)
+newIOProfiler measureAlloc dir reqId reqUrl logSummary = (Just <$> acquire) `catchAny` \_ -> pure Nothing
   where
     acquire = do
       createDirectoryIfMissing True dir
