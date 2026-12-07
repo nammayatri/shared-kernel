@@ -67,11 +67,14 @@ data IOProfiler = IOProfiler
     ipTotals :: IR.IORef (M.Map Text (Int, Double)),
     ipState :: IR.IORef ProfState,
     ipLogSummary :: Text -> IO (),
-    -- | True only for profiles asked for with @IO_MEMPROFILE_DIR@. When False no allocation counter is ever read.
-    ipMeasureAlloc :: Bool,
-    -- | Allocation counter of the creating thread at creation (0 when not measuring).
-    ipAllocStart :: Int64
+    -- | Allocation counter of the creating thread at creation. 'Just' only for profiles asked for with
+    -- @IO_MEMPROFILE_DIR@; when 'Nothing' no allocation counter is ever read.
+    ipAllocStart :: Maybe Int64
   }
+
+-- | What a profile records: IO calls and times only (@IO_PROFILE_DIR@), or also the bytes allocated
+-- (@IO_MEMPROFILE_DIR@).
+data ProfileMode = IOOnly | IOAndMemory
 
 data IOProfEvent = IOProfEvent
   { layer :: Text,
@@ -107,17 +110,17 @@ instance A.ToJSON IOProfEvent where
 nowMs :: IO Double
 nowMs = (\t -> realToFrac t * 1000) <$> getPOSIXTime
 
--- | What the environment asks for: the directory and whether to also measure allocation.
+-- | What the environment asks for: the directory and the 'ProfileMode'.
 -- @IO_MEMPROFILE_DIR@ wins when both variables are set. The environment is read once, on first use,
 -- so a request with both variables unset costs one pattern match and nothing else.
 {-# NOINLINE profileSwitch #-}
-profileSwitch :: Maybe (FilePath, Bool)
+profileSwitch :: Maybe (FilePath, ProfileMode)
 profileSwitch = unsafePerformIO $ do
   memDir <- lookupEnv "IO_MEMPROFILE_DIR"
   ioDir <- lookupEnv "IO_PROFILE_DIR"
   pure $ case (memDir, ioDir) of
-    (Just dir, _) -> Just (dir, True)
-    (Nothing, Just dir) -> Just (dir, False)
+    (Just dir, _) -> Just (dir, IOAndMemory)
+    (Nothing, Just dir) -> Just (dir, IOOnly)
     (Nothing, Nothing) -> Nothing
 
 -- | The profiler the environment asks for, for one request/job: 'Nothing' when neither
@@ -126,15 +129,15 @@ profileSwitch = unsafePerformIO $ do
 newIOProfilerFromEnv :: Text -> Text -> (Text -> IO ()) -> IO (Maybe IOProfiler)
 newIOProfilerFromEnv reqId reqUrl logSummary = case profileSwitch of
   Nothing -> pure Nothing
-  Just (dir, measureAlloc) -> newIOProfiler measureAlloc dir reqId reqUrl logSummary
+  Just (dir, mode) -> newIOProfiler mode dir reqId reqUrl logSummary
 
 -- | Reads the current thread's allocation counter, or 'Nothing' when this profiler does not measure
 -- memory (the usual case: no counter is touched). The counter starts at 0 for a new thread and goes
 -- DOWN by every byte the thread allocates, so bytes allocated = reading before - reading after.
 allocCounter :: IOProfiler -> IO (Maybe Int64)
-allocCounter p
-  | p.ipMeasureAlloc = Just <$> getAllocationCounter
-  | otherwise = pure Nothing
+allocCounter p = case p.ipAllocStart of
+  Just _ -> Just <$> getAllocationCounter
+  Nothing -> pure Nothing
 
 -- | Bytes allocated between two 'allocCounter' readings taken on the same thread.
 allocBetween :: Maybe Int64 -> Maybe Int64 -> Maybe Int64
@@ -142,10 +145,9 @@ allocBetween before after = (-) <$> before <*> after
 
 -- | Creates the profiler for one request/job, or 'Nothing' if its file cannot be set up (unwritable
 -- directory, ...): profiling must never stop the request it observes, so the caller just carries on
--- without one. Any handle opened before a failure is closed again. The 'Bool' says whether to also
--- measure memory.
-newIOProfiler :: Bool -> FilePath -> Text -> Text -> (Text -> IO ()) -> IO (Maybe IOProfiler)
-newIOProfiler measureAlloc dir reqId reqUrl logSummary = (Just <$> acquire) `catchAny` \_ -> pure Nothing
+-- without one. Any handle opened before a failure is closed again.
+newIOProfiler :: ProfileMode -> FilePath -> Text -> Text -> (Text -> IO ()) -> IO (Maybe IOProfiler)
+newIOProfiler mode dir reqId reqUrl logSummary = (Just <$> acquire) `catchAny` \_ -> pure Nothing
   where
     acquire = do
       createDirectoryIfMissing True dir
@@ -162,7 +164,9 @@ newIOProfiler measureAlloc dir reqId reqUrl logSummary = (Just <$> acquire) `cat
           totalsRef <- IR.newIORef M.empty
           stateRef <- IR.newIORef (ProfState 0 False False)
           startedAt <- nowMs
-          allocStart <- if measureAlloc then getAllocationCounter else pure 0
+          allocStart <- case mode of
+            IOAndMemory -> Just <$> getAllocationCounter
+            IOOnly -> pure Nothing
           let p =
                 IOProfiler
                   { ipRequestId = reqId,
@@ -172,7 +176,6 @@ newIOProfiler measureAlloc dir reqId reqUrl logSummary = (Just <$> acquire) `cat
                     ipTotals = totalsRef,
                     ipState = stateRef,
                     ipLogSummary = logSummary,
-                    ipMeasureAlloc = measureAlloc,
                     ipAllocStart = allocStart
                   }
           writeLine p (A.object ["kind" A..= ("request" :: Text), "requestId" A..= reqId, "url" A..= reqUrl, "start" A..= startedAt])
@@ -229,25 +232,25 @@ forkFinished p = do
 -- close the file). Writes the bytes the whole thread allocated: its counter started at 0, so minus the
 -- counter is the total. Does nothing unless this profiler measures memory.
 recordForkEnd :: IOProfiler -> Text -> IO ()
-recordForkEnd p tag = recordAllocLine p "fork-end" tag negate
+recordForkEnd p tag = recordAllocLine p "fork-end" tag (\_ counter -> negate counter)
 
 -- | Call on the thread that created the profiler, once the response is out. When measuring memory it
 -- first writes the bytes that thread allocated since the profiler was made; that line must come
 -- before 'finishIfDone', which can close the file.
 markResponded :: IOProfiler -> IO ()
 markResponded p = do
-  recordAllocLine p "request-end" "" (p.ipAllocStart -)
+  recordAllocLine p "request-end" "" (-)
   IR.atomicModifyIORef' p.ipState $ \s -> (s {psResponded = True}, ())
   finishIfDone p
 
--- | Writes one @meta/alloc/<op>@ line on the current thread, its bytes computed from the thread's
--- allocation counter read now. Does nothing unless this profiler measures memory.
-recordAllocLine :: IOProfiler -> Text -> Text -> (Int64 -> Int64) -> IO ()
-recordAllocLine p op target bytesFromCounter = when p.ipMeasureAlloc $ do
+-- | Writes one @meta/alloc/<op>@ line on the current thread, its bytes computed from 'ipAllocStart'
+-- and the thread's allocation counter read now. Does nothing unless this profiler measures memory.
+recordAllocLine :: IOProfiler -> Text -> Text -> (Int64 -> Int64 -> Int64) -> IO ()
+recordAllocLine p op target bytes = whenJust p.ipAllocStart $ \allocStart -> do
   counter <- getAllocationCounter
   tid <- myThreadId
   now <- nowMs
-  recordIOEvent p $ IOProfEvent "meta" "alloc" op target now now (show tid) Nothing True (Just (bytesFromCounter counter))
+  recordIOEvent p $ IOProfEvent "meta" "alloc" op target now now (show tid) Nothing True (Just (bytes allocStart counter))
 
 -- | Logs the summary and closes the file exactly once, when the response has
 -- been sent and no forked thread is still running.
