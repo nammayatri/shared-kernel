@@ -19,6 +19,7 @@ module Kernel.External.Payout.Juspay.Types.Payout where
 import Data.Aeson as A
 import Kernel.Beam.Lib.UtilsTH (mkBeamInstancesForEnum)
 import Kernel.Prelude
+import Kernel.Utils.Text (encodeToText)
 
 --------------------------------------------------------------------------
 -- Payout Create Order Types
@@ -64,7 +65,23 @@ data WebhookDetails = WebhookDetails
     customHeader :: Maybe Text
   }
   deriving (Show, Generic, ToSchema, Eq)
-  deriving anyclass (FromJSON, ToJSON)
+  deriving anyclass (ToJSON)
+
+-- | We send @customHeader@ as a JSON-encoded string, but Juspay echoes it back in its responses as a
+-- JSON object (seen on both the plain and the encrypted order APIs). Accept either form: a string
+-- as is, anything else re-encoded to its JSON text, so the order response still decodes.
+instance FromJSON WebhookDetails where
+  parseJSON = withObject "WebhookDetails" $ \o ->
+    WebhookDetails
+      <$> o .:? "username"
+      <*> o .:? "password"
+      <*> o .:? "url"
+      <*> ((>>= headerText) <$> o .:? "customHeader")
+    where
+      headerText = \case
+        A.String t -> Just t
+        A.Null -> Nothing
+        v -> Just (encodeToText v)
 
 data AdditionalInfo = AdditionalInfo
   { webhookDetails :: Maybe WebhookDetails,
@@ -277,3 +294,18 @@ instance FromJSON CreatePayoutOrderReq where
 type PayoutOrderStatusResp = PayoutOrderResp
 
 type CreatePayoutOrderResp = PayoutOrderResp
+
+---------------------------------------------------------------------------
+-- Encrypted Payout Create Order Types (POST /payout/merchant/v1.1/orders)
+
+data JuspayEncryptedPayload = JuspayEncryptedPayload
+  { payload :: Text,
+    -- | Juspay's key id, the key the JWE is encrypted to.
+    kid :: Text,
+    -- | Our key id, as registered with Juspay.
+    sid :: Text,
+    -- | Always @"compact"@.
+    format :: Text
+  }
+  deriving stock (Show, Generic)
+  deriving anyclass (FromJSON, ToJSON)
