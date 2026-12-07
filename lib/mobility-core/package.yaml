@@ -119,6 +119,7 @@ dependencies:
   - time
   - template-haskell
   - generic-lens
+  - ghc-compact
   - base64-bytestring
   - unordered-containers
   - geojson
@@ -186,6 +187,9 @@ library:
   source-dirs:
     - src
     - auto-generated
+  # exact per-entry sizes for the in-memory cache's compact regions
+  c-sources:
+    - cbits/inmem_arena.c
 
 tests:
   mobility-core-tests:

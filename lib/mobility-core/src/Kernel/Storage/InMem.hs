@@ -19,21 +19,26 @@ import qualified Data.ByteArray as BA
 import qualified Data.ByteString.Lazy as BSL
 import qualified Data.HashMap.Strict as HM
 import qualified Data.HashSet as HS
+import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import Data.String.Conversions
 import qualified Data.Text as T
 import Data.Time (timeToTimeOfDay, utctDayTime)
 import Data.Typeable
 import Database.Redis as Hedis
 import EulerHS.Prelude
+import GHC.Clock (getMonotonicTimeNSec)
 import Kernel.Storage.Hedis.Config
 import Kernel.Storage.Hedis.Queries (runInMultiCloudRedisWrite, setExp)
+import Kernel.Storage.InMem.Arena (ArenaStats (..), arenaStats, forgetArenas, newArenas, placeValue, planReclaim)
 import Kernel.Storage.InMem.Management.SidecarClient (callRefresh, callRegisterKey)
 import Kernel.Storage.InMem.Management.Types (RegisterKeyRequest (..), SidecarRefreshRequest (..))
 import Kernel.Types.App (MonadFlow)
 import Kernel.Types.CacheFlow
 import Kernel.Types.TryException (TryException)
-import Kernel.Utils.Time (Seconds, UTCTime, addUTCTime, getCurrentTime, secondsToNominalDiffTime, threadDelaySec)
+import Kernel.Utils.Time (Seconds, UTCTime, getCurrentTime, threadDelaySec)
 import qualified Network.HTTP.Client as HTTP
+import qualified Prometheus as Prom
 import Servant.Client (parseBaseUrl)
 import qualified System.Environment as Se
 import Text.Hex (encodeHex)
@@ -66,15 +71,17 @@ withInMemCache cacheKeys ttlInSeconds fn = do
         Just cacheKey -> do
           let inMemCache = inMemHashMap inMemEnv
           mbRes <- HM.lookup cacheKey . cache <$> readIORef inMemCache
-          now <- getCurrentTime
+          -- Monotonic nanoseconds: the TTL check is one Word64 comparison.
+          -- (addUTCTime + compare cost ~270 ns, twice per hit.)
+          now <- liftIO getMonotonicTimeNSec
           case mbRes of
             Just resAny -> do
-              if addUTCTime (fromIntegral resAny.ttlInSeconds) resAny.createdAt > now
+              if resAny.expiresAt > now
                 then do
                   -- Touch lastUsed at most once per 10s per key: LRU eviction
                   -- needs real usage info, but a write per read would make
                   -- every hit contend on the shared IORef.
-                  when (addUTCTime 10 resAny.lastUsed < now) $
+                  when (resAny.lastUsed + tenSecondsNs < now) $
                     void $
                       atomicModifyIORef' inMemCache $ \cur ->
                         (cur {cache = HM.adjust (\(i :: InMemKeyInfo) -> i {lastUsed = now}) cacheKey (cache cur)}, ())
@@ -82,27 +89,46 @@ withInMemCache cacheKeys ttlInSeconds fn = do
                   -- genuine collision; treat that as a miss rather than
                   -- returning a value of the wrong type.
                   case cachedValue resAny of
-                    InMemValue a -> maybe (recache inMemEnv inMemCache now cacheKey) pure (cast a)
-                else recache inMemEnv inMemCache now cacheKey
-            Nothing -> recache inMemEnv inMemCache now cacheKey
+                    InMemValue a -> maybe (recache inMemEnv inMemCache cacheKey) pure (cast a)
+                else recache inMemEnv inMemCache cacheKey
+            Nothing -> recache inMemEnv inMemCache cacheKey
     else fn
   where
-    recache env inMemCache now cacheKey = do
+    recache env inMemCache cacheKey = do
       res <- fn
-      -- Size = length of the JSON encoding. The encoding is only measured and
-      -- is garbage right after: storing it would keep a second full copy of
-      -- every entry alive. The management endpoint re-encodes from
-      -- 'cachedValue' on demand.
-      let sizeOfRes = fromIntegral (BSL.length (Ae.encode res))
-          keyInfo = sizeOfRes `seq` InMemKeyInfo {lastUsed = now, cachedValue = InMemValue res, cacheDataSize = sizeOfRes, createdAt = now, ttlInSeconds = ttlInSeconds}
+      -- The value is deep-copied into a compact region, where the GC never
+      -- traverses it (see Kernel.Storage.InMem.Arena). Its size is exact.
+      -- A value that cannot be compacted (or any value under the nonmoving
+      -- GC) stays on the heap, sized by its JSON encoding as before.
+      placed <- liftIO $ placeValue (inMemArenas env) res
+      (stored, arena, sizeOfRes) <- case placed of
+        Just (v, a, bytes) -> pure (v, a, fromIntegral bytes)
+        Nothing -> pure (res, -1, fromIntegral (BSL.length (Ae.encode res)))
+      gen <- liftIO $ atomicModifyIORef' (inMemEntryGen env) (\n -> (n + 1, n))
+      now <- liftIO getMonotonicTimeNSec
+      let keyInfo =
+            InMemKeyInfo
+              { lastUsed = now,
+                cachedValue = InMemValue stored,
+                cacheDataSize = sizeOfRes,
+                expiresAt = now + secondsToNs ttlInSeconds,
+                ttlInSeconds = ttlInSeconds,
+                arenaId = arena,
+                entryGen = gen
+              }
       void $
         atomicModifyIORef' inMemCache $ \old ->
           let newCache = HM.insert cacheKey keyInfo (cache old)
-           in -- seq: the records are lazy, so without it the insert stays an
-              -- unevaluated thunk that some later reader forces on the request path.
-              (newCache `seq` old {cache = newCache, cacheSize = cacheSize old + sizeOfRes}, ())
+           in (newCache `seq` old {cache = newCache, cacheSize = cacheSize old + sizeOfRes}, ())
       registerKeyWithSidecar env cacheKey ttlInSeconds
-      pure res
+      -- the arena copy: equal to res, and keeps no reference to fn's heap data
+      pure stored
+
+tenSecondsNs :: Word64
+tenSecondsNs = 10000000000
+
+secondsToNs :: Seconds -> Word64
+secondsToNs s = fromIntegral s * 1000000000
 
 registerKeyWithSidecar :: MonadIO m => InMemEnv -> Text -> Seconds -> m ()
 registerKeyWithSidecar env cacheKey cacheTtl =
@@ -149,11 +175,20 @@ inMemCleanupThread mbHedisEnv inMemEnv lastAppliedForceCleanup = do
     `catch` \(e :: SomeException) -> putStrLn ("inMemCleanupThread: cycle failed: " <> show e :: String)
   threadDelaySec $ 60
 
--- | One cleanup cycle. Decisions that need the whole map (LRU ordering) are
--- computed on a snapshot, but removal is applied with an atomic modify of the
--- LIVE map — the previous read-compute-writeIORef sequence silently deleted
--- every insert that landed during the sweep window (which grew with cache
--- size, making pods age faster the bigger their cache got).
+-- | One cleanup cycle:
+--
+-- 1. drop expired entries (and any forced-cleanup match),
+-- 2. reclaim arenas (forget empty ones, defragment sparse ones),
+-- 3. if the cache's real footprint is over 'maxInMemSize', drop the least
+--    recently used entries and reclaim again.
+--
+-- The footprint is arena bytes, live and dead, plus the entries kept on the
+-- heap. Capping live bytes alone let dead arena bytes grow unchecked: with
+-- arenas defragmented only below half live, a 1 GB cap allowed ~2 GB.
+--
+-- Decisions that need the whole map (LRU ordering) are computed on a
+-- snapshot, but removal is applied with an atomic modify of the LIVE map, so
+-- inserts that land during the sweep are kept.
 inMemCleanupCycle :: Maybe HedisEnv -> InMemEnv -> IORef (Maybe ByteString) -> IO ()
 inMemCleanupCycle mbHedisEnv inMemEnv lastAppliedForceCleanup = do
   let inMemCache = inMemEnv.inMemHashMap
@@ -161,42 +196,38 @@ inMemCleanupCycle mbHedisEnv inMemEnv lastAppliedForceCleanup = do
   -- Network I/O first, before any cache reads, so the snapshot->apply window
   -- stays as small as possible.
   mbForceCleanup <- readForceCleanupFlag
-  now <- getCurrentTime
+  now <- getMonotonicTimeNSec
   snapshot <- readIORef inMemCache
-  let isExpired keyInfo = addUTCTime (secondsToNominalDiffTime keyInfo.ttlInSeconds) keyInfo.createdAt < now
-      liveEntries = HM.filter (not . isExpired) (cache snapshot)
-      liveSize = foldl' (\acc keyInfo -> acc + keyInfo.cacheDataSize) 0 (HM.elems liveEntries)
-      anyExpired = HM.size liveEntries < HM.size (cache snapshot)
-      -- LRU eviction set, decided on the snapshot (needs a full sort — too
-      -- heavy to run inside the atomic section).
-      lruDropSet =
-        if liveSize > maxInMemSize
-          then
-            let targetSize = floor (fromIntegral maxInMemSize * 0.75 :: Double) :: Bytes
-                newestFirst = reverse $ sortOn (\(_, InMemKeyInfo {lastUsed}) -> lastUsed) $ HM.toList liveEntries
-                (_, dropped) =
-                  foldl'
-                    ( \(acc, drops) (k, InMemKeyInfo {cacheDataSize}) ->
-                        if cacheDataSize + acc <= targetSize
-                          then (acc + cacheDataSize, drops)
-                          else (acc, HS.insert k drops)
-                    )
-                    (0, HS.empty)
-                    newestFirst
-             in dropped
-          else HS.empty
+  let isExpired keyInfo = keyInfo.expiresAt < now
+      anyExpired = any isExpired (HM.elems (cache snapshot))
       matchesForce k = case mbForceCleanup of
         Just (Just cleanupKeyPrefix) -> cleanupKeyPrefix `T.isInfixOf` k
         Just Nothing -> True -- full wipe requested
         Nothing -> False
-      -- TTL is re-checked against the entry actually in the live map, so a
-      -- key recached during the sweep (fresh createdAt) is kept.
-      shouldDrop k v = isExpired v || k `HS.member` lruDropSet || matchesForce k
-  when (anyExpired || not (HS.null lruDropSet) || isJust mbForceCleanup) $
-    atomicModifyIORef' inMemCache $ \cur ->
-      let newCache = HM.filterWithKey (\k v -> not (shouldDrop k v)) (cache cur)
-          newSize = foldl' (\acc keyInfo -> acc + keyInfo.cacheDataSize) 0 (HM.elems newCache)
-       in (newCache `seq` InMemCacheInfo {cache = newCache, cacheSize = newSize, createdAt = cur.createdAt}, ())
+  -- TTL is re-checked against the entry actually in the live map, so a key
+  -- recached during the sweep (fresh expiresAt) is kept.
+  when (anyExpired || isJust mbForceCleanup) $
+    dropEntries inMemCache (\k v -> isExpired v || matchesForce k)
+  reclaimArenas inMemEnv
+  usage <- cacheFootprint inMemEnv
+  when (usage > maxInMemSize) $ do
+    live <- readIORef inMemCache
+    let targetSize = floor (fromIntegral maxInMemSize * 0.75 :: Double) :: Bytes
+        excess = usage - targetSize
+        oldestFirst = sortOn (\(_, InMemKeyInfo {lastUsed}) -> lastUsed) $ HM.toList (cache live)
+        (_, lruDropSet) =
+          foldl'
+            ( \(freed, drops) (k, InMemKeyInfo {cacheDataSize}) ->
+                if freed >= excess
+                  then (freed, drops)
+                  else (freed + cacheDataSize, HS.insert k drops)
+            )
+            (0, HS.empty)
+            oldestFirst
+    unless (HS.null lruDropSet) $ do
+      dropEntries inMemCache (\k _ -> k `HS.member` lruDropSet)
+      reclaimArenas inMemEnv
+  publishInMemMetrics inMemEnv
   where
     -- Just (Just prefix) = clean keys matching prefix; Just Nothing = full
     -- wipe; Nothing = no (new) flag. Each flag value is applied once — its
@@ -223,6 +254,79 @@ inMemCleanupCycle mbHedisEnv inMemEnv lastAppliedForceCleanup = do
                     pure (Just (forceCleanupKeyPrefix cacheExpiryValue))
                   else pure Nothing
 
+-- | Arena reclamation, run at the end of every cleanup cycle. Live bytes per
+-- arena are summed from the index, so the hot path keeps no counters.
+-- Arenas with no live entries are just forgotten (no copying). Sealed arenas
+-- under half live have their live entries re-placed into the current arena,
+-- one entry at a time under the arena lock. Each move is applied only if the
+-- key still holds the same write ('entryGen'), so a concurrent recache is
+-- never overwritten. Forgotten arenas are freed by the next major GC.
+reclaimArenas :: InMemEnv -> IO ()
+reclaimArenas inMemEnv = do
+  let inMemCache = inMemEnv.inMemHashMap
+      arenas = inMemEnv.inMemArenas
+  entries <- HM.toList . cache <$> readIORef inMemCache
+  let liveBy = IM.fromListWith (+) [(ki.arenaId, fromIntegral ki.cacheDataSize) | (_, ki) <- entries, ki.arenaId >= 0]
+  (emptyArenas, sparse) <- planReclaim arenas liveBy
+  unmoved <- forM [(k, ki) | (k, ki) <- entries, ki.arenaId `IS.member` sparse] $ \(k, ki) ->
+    case cachedValue ki of
+      InMemValue a -> do
+        placed <- placeValue arenas a
+        case placed of
+          -- Not moved: the entry still points into this arena, so it must stay
+          -- tracked (and counted). Forgetting it would pin an untracked arena
+          -- until the entry expires.
+          Nothing -> pure (Just ki.arenaId)
+          Just (moved, arena, bytes) -> do
+            atomicModifyIORef' inMemCache $ \cur ->
+              let adjustEntry i
+                    | i.entryGen == ki.entryGen = i {cachedValue = InMemValue moved, arenaId = arena, cacheDataSize = fromIntegral bytes}
+                    | otherwise = i
+                  newCache = HM.adjust adjustEntry k (cache cur)
+               in (newCache `seq` cur {cache = newCache}, ())
+            pure Nothing
+  let keep = IS.fromList (catMaybes unmoved)
+  forgetArenas arenas (IS.fromList emptyArenas <> (sparse `IS.difference` keep))
+
+dropEntries :: IORef InMemCacheInfo -> (Text -> InMemKeyInfo -> Bool) -> IO ()
+dropEntries inMemCache shouldDrop =
+  atomicModifyIORef' inMemCache $ \cur ->
+    let newCache = HM.filterWithKey (\k v -> not (shouldDrop k v)) (cache cur)
+        newSize = foldl' (\acc keyInfo -> acc + keyInfo.cacheDataSize) 0 (HM.elems newCache)
+     in (newCache `seq` InMemCacheInfo {cache = newCache, cacheSize = newSize, createdAt = cur.createdAt}, ())
+
+-- | What the cache really holds: arena bytes (live and dead) plus the
+-- entries kept on the heap (sized by their JSON encoding).
+cacheFootprint :: InMemEnv -> IO Bytes
+cacheFootprint inMemEnv = do
+  stats <- arenaStats inMemEnv.inMemArenas
+  entries <- HM.elems . cache <$> readIORef inMemEnv.inMemHashMap
+  let heapBytes = foldl' (\acc ki -> if ki.arenaId < 0 then acc + ki.cacheDataSize else acc) 0 entries
+  pure (fromIntegral stats.footprintBytes + heapBytes)
+
+{-# NOINLINE inMemCacheGauge #-}
+inMemCacheGauge :: Prom.Vector Prom.Label1 Prom.Gauge
+inMemCacheGauge =
+  Prom.unsafeRegister $
+    Prom.vector "stat" $
+      Prom.gauge (Prom.Info "inmem_cache" "In-memory cache state, refreshed every cleanup cycle: live_bytes, heap_bytes, arena_footprint_bytes, arena_dead_bytes, entries, sealed_arenas, compaction_failures, uncompactable_types")
+
+publishInMemMetrics :: InMemEnv -> IO ()
+publishInMemMetrics inMemEnv = do
+  stats <- arenaStats inMemEnv.inMemArenas
+  entries <- HM.elems . cache <$> readIORef inMemEnv.inMemHashMap
+  let arenaLive = foldl' (\acc ki -> if ki.arenaId >= 0 then acc + ki.cacheDataSize else acc) 0 entries
+      heapBytes = foldl' (\acc ki -> if ki.arenaId < 0 then acc + ki.cacheDataSize else acc) 0 entries
+      setStat stat v = Prom.withLabel inMemCacheGauge stat (`Prom.setGauge` v)
+  setStat "live_bytes" (fromIntegral (arenaLive + heapBytes))
+  setStat "heap_bytes" (fromIntegral heapBytes)
+  setStat "arena_footprint_bytes" (fromIntegral stats.footprintBytes)
+  setStat "arena_dead_bytes" (fromIntegral (max 0 (fromIntegral stats.footprintBytes - arenaLive)))
+  setStat "entries" (fromIntegral (length entries))
+  setStat "sealed_arenas" (fromIntegral stats.sealedArenaCount)
+  setStat "compaction_failures" (fromIntegral stats.compactionFailures)
+  setStat "uncompactable_types" (fromIntegral stats.uncompactableTypeCount)
+
 setupInMemEnv :: InMemConfig -> Maybe HedisEnv -> IO InMemEnv
 setupInMemEnv inMemConfig mbHedisEnv = do
   now <- getCurrentTime
@@ -233,12 +337,16 @@ setupInMemEnv inMemConfig mbHedisEnv = do
     then do
       let inMemCacheInfo = defaultInMemCacheInfo now
       inMemHashMap <- newIORef inMemCacheInfo
+      inMemArenas <- newArenas
+      inMemEntryGen <- newIORef 0
       lastAppliedForceCleanup <- newIORef Nothing
       let inMemEnv =
             InMemEnv
               { enableInMem = inMemConfig.enableInMem,
                 maxInMemSize = inMemConfig.maxInMemSize,
                 inMemHashMap = inMemHashMap,
+                inMemArenas = inMemArenas,
+                inMemEntryGen = inMemEntryGen,
                 inMemSidecarEnv = mbSidecarEnv,
                 inMemManagementToken = mgmtToken,
                 inMemServiceName = svcName
@@ -247,7 +355,9 @@ setupInMemEnv inMemConfig mbHedisEnv = do
       pure inMemEnv
     else do
       inMemHashMap <- newIORef $ defaultInMemCacheInfo now
-      pure $ InMemEnv {enableInMem = False, maxInMemSize = 0, inMemHashMap, inMemSidecarEnv = mbSidecarEnv, inMemManagementToken = mgmtToken, inMemServiceName = svcName}
+      inMemArenas <- newArenas
+      inMemEntryGen <- newIORef 0
+      pure $ InMemEnv {enableInMem = False, maxInMemSize = 0, inMemHashMap, inMemArenas, inMemEntryGen, inMemSidecarEnv = mbSidecarEnv, inMemManagementToken = mgmtToken, inMemServiceName = svcName}
 
 initSidecarEnv :: IO (Maybe InMemSidecarEnv)
 initSidecarEnv = do
