@@ -133,9 +133,7 @@ data JuspayProductDiscount = JuspayProductDiscount
 data BestOfferCombinationBenefit = BestOfferCombinationBenefit
   { _type :: Text,
     calculation_rule :: Text,
-    value :: HighPrecMoney,
-    max_amount :: Maybe HighPrecMoney,
-    roundoff_rule :: Maybe OfferRoundoffRule
+    value :: HighPrecMoney
   }
   deriving stock (Show, Generic)
   deriving anyclass (ToSchema)
@@ -146,13 +144,6 @@ instance FromJSON BestOfferCombinationBenefit where
 instance ToJSON BestOfferCombinationBenefit where
   toJSON = genericToJSON stripPrefixUnderscoreIfAny
 
-data OfferRoundoffRule = OfferRoundoffRule
-  { function :: Maybe Text,
-    decimal_places :: Maybe Text
-  }
-  deriving stock (Show, Generic)
-  deriving anyclass (FromJSON, ToJSON, ToSchema)
-
 data OfferResp = OfferResp
   { offer_id :: Text,
     status :: OfferListStatus,
@@ -160,8 +151,7 @@ data OfferResp = OfferResp
     offer_description :: OfferDescription,
     ui_configs :: Maybe OfferUIConfigs,
     offer_rules :: OfferRules,
-    order_breakup :: OrderBreakup,
-    end_time_utc :: Maybe UTCTime
+    order_breakup :: OrderBreakup
   }
   deriving stock (Show, Generic)
   deriving anyclass (FromJSON, ToJSON, ToSchema)
@@ -214,8 +204,7 @@ data OfferRules = OfferRules
 
 data OfferRulesAmount = OfferRulesAmount
   { currency :: Currency,
-    min_order_amount :: Text,
-    max_order_amount :: Maybe Text
+    min_order_amount :: Text
   }
   deriving stock (Show, Generic)
   deriving anyclass (FromJSON, ToJSON, ToSchema)
