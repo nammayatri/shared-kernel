@@ -218,7 +218,7 @@ writeEventsAndSummary p = do
         t1 <- nowMs
         BL.hPutStrLn h . A.encode $ IOProfEvent "meta" "write" "events" (show (length events) <> " events") t0 t1 "" Nothing True
         pure (Just (t1 - t0))
-    )
+      )
       `catchAny` \_ -> pure Nothing
   ts <- IR.readIORef p.ipTotals
   let summary =
