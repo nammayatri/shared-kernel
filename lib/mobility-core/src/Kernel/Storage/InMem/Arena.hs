@@ -25,7 +25,8 @@
 -- entries) is traced.
 --
 -- * 'placeValue' deep-copies a value into the current arena (the one copy a
---   miss pays) and returns the copy, the arena id and its exact size.
+--   miss pays), preserving sharing inside the value, and returns the copy,
+--   the arena id and its exact size.
 -- * When the current arena passes 'arenaLimitBytes' it is sealed and a new
 --   one is started. Sealing copies nothing.
 -- * Replaced, expired and evicted values become dead bytes in their arena.
@@ -33,8 +34,13 @@
 --   moves the live entries out of sealed arenas that are under half live,
 --   copying only those entries. A forgotten arena is freed at the next major
 --   GC, once nothing points into it.
+-- * A type whose value fails to compact is remembered and kept on the heap
+--   from then on, so it does not leave a partial copy in an arena on every
+--   miss.
 --
--- Worst-case footprint: about 2x live bytes plus one arena.
+-- Worst-case footprint: live bytes / 'defragBelowLiveFraction' plus one
+-- arena. The cache's size cap is applied to 'arenaFootprint' (dead bytes
+-- included), not to live bytes alone.
 module Kernel.Storage.InMem.Arena
   ( Arenas,
     newArenas,
@@ -42,6 +48,8 @@ module Kernel.Storage.InMem.Arena
     planReclaim,
     forgetArenas,
     arenaFootprint,
+    ArenaStats (..),
+    arenaStats,
   )
 where
 
@@ -51,8 +59,10 @@ import Control.Monad (unless)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
+import qualified Data.Set as Set
 import qualified Data.Text as T
-import GHC.Compact (Compact, compactAdd, compactSized, getCompact, inCompact)
+import Data.Typeable (TypeRep, Typeable, typeOf)
+import GHC.Compact (Compact, compactAdd, compactAddWithSharing, compactSized, getCompact, inCompact)
 import GHC.Exts (Ptr (..), anyToAddr#)
 import GHC.IO (IO (..))
 import Prelude
@@ -61,17 +71,19 @@ foreign import ccall unsafe "hs_inmem_arena_used_bytes" c_usedBytes :: Ptr () ->
 
 foreign import ccall unsafe "hs_inmem_rts_uses_nonmoving" c_usesNonmoving :: IO Word
 
--- | Seal the current arena once it holds this many bytes.
+-- | Seal the current arena once it holds this many bytes. Small arenas empty
+-- (and are freed without copying) sooner, and one stray reference pins less.
 arenaLimitBytes :: Int
-arenaLimitBytes = 32 * 1024 * 1024
+arenaLimitBytes = 8 * 1024 * 1024
 
 -- | Size of each block an arena grows by (must stay under a 1 MB megablock).
 arenaBlockBytes :: Int
 arenaBlockBytes = 512 * 1024
 
 -- | Defragment a sealed arena when less than this fraction of it is live.
+-- At 0.5 up to half of all arena bytes could be dead and uncounted.
 defragBelowLiveFraction :: Double
-defragBelowLiveFraction = 0.5
+defragBelowLiveFraction = 0.75
 
 data Cur = Cur
   { curId :: !Int,
@@ -91,7 +103,19 @@ data Arenas = Arenas
     enabled :: !Bool,
     current :: !(MVar Cur),
     -- | sealed arena id -> its total bytes
-    sealed :: !(IORef (IM.IntMap Int))
+    sealed :: !(IORef (IM.IntMap Int)),
+    -- | types whose values failed to compact; kept on the heap from then on
+    uncompactable :: !(IORef (Set.Set TypeRep)),
+    -- | compaction failures so far (each may have left a partial copy behind)
+    failedCompactions :: !(IORef Int)
+  }
+
+data ArenaStats = ArenaStats
+  { -- | bytes reserved in arenas (sealed plus current), live or dead
+    footprintBytes :: !Int,
+    sealedArenaCount :: !Int,
+    compactionFailures :: !Int,
+    uncompactableTypeCount :: !Int
   }
 
 -- | Exact bytes used so far by an arena, through the address of a value
@@ -117,7 +141,7 @@ newCur i = do
 newArenas :: IO Arenas
 newArenas = do
   nonmoving <- (/= 0) <$> c_usesNonmoving
-  Arenas (not nonmoving) <$> (newMVar =<< newCur 0) <*> newIORef IM.empty
+  Arenas (not nonmoving) <$> (newMVar =<< newCur 0) <*> newIORef IM.empty <*> newIORef Set.empty <*> newIORef 0
 
 -- | Deep-copy a value into the current arena, sealing it first if it is full.
 -- Returns the value as it lives in the arena, the arena id and the exact
@@ -126,17 +150,27 @@ newArenas = do
 -- contains functions, mutable references or pinned byte arrays such as a
 -- strict ByteString), or the value is a static constructor (Nothing, [],
 -- (), True, ...) that costs the GC nothing anyway.
+-- After one failure the value's type is not tried again: every attempt can
+-- leave a partial copy (dead bytes) in the arena.
 -- Any other exception from forcing the value propagates, as it would have
 -- from the JSON encode this replaces.
-placeValue :: Arenas -> a -> IO (Maybe (a, Int, Int))
+placeValue :: Typeable a => Arenas -> a -> IO (Maybe (a, Int, Int))
 placeValue arenas v
   | not (enabled arenas) = pure Nothing
-  | otherwise =
-    place arenas v >>= \case
-      Right placed -> pure placed
-      Left e
-        | Just (_ :: CompactionFailed) <- fromException e -> pure Nothing
-        | otherwise -> throwIO e
+  | otherwise = do
+    let ty = typeOf v
+    skip <- Set.member ty <$> readIORef (uncompactable arenas)
+    if skip
+      then pure Nothing
+      else
+        place arenas v >>= \case
+          Right placed -> pure placed
+          Left e
+            | Just (_ :: CompactionFailed) <- fromException e -> do
+              atomicModifyIORef' (uncompactable arenas) (\s -> (Set.insert ty s, ()))
+              atomicModifyIORef' (failedCompactions arenas) (\n -> (n + 1, ()))
+              pure Nothing
+            | otherwise -> throwIO e
 
 place :: Arenas -> a -> IO (Either SomeException (Maybe (a, Int, Int)))
 place arenas v = modifyMVar (current arenas) $ \c0 -> do
@@ -146,7 +180,10 @@ place arenas v = modifyMVar (current arenas) $ \c0 -> do
         atomicModifyIORef' (sealed arenas) (\s -> (IM.insert (curId c0) (curUsed c0) s, ()))
         newCur (curId c0 + 1)
       else pure c0
-  r <- try (compactAdd (curCompact c) v)
+  -- With sharing: a value that references one object many times (records
+  -- sharing a Text, an outer cached value built from inner ones) is copied
+  -- once, as it is on the heap. Plain compactAdd copies it once per reference.
+  r <- try (compactAddWithSharing (curCompact c) v)
   -- Measured through the arena's own probe, never through the result:
   -- compactAdd returns a static constructor (Nothing, [], ...) as-is, outside
   -- any arena. Measured on failure too, because compactAdd may have copied
@@ -187,3 +224,11 @@ arenaFootprint arenas = do
   s <- readIORef (sealed arenas)
   c <- readMVar (current arenas)
   pure (sum (IM.elems s) + curUsed c)
+
+arenaStats :: Arenas -> IO ArenaStats
+arenaStats arenas = do
+  fp <- arenaFootprint arenas
+  s <- readIORef (sealed arenas)
+  f <- readIORef (failedCompactions arenas)
+  u <- readIORef (uncompactable arenas)
+  pure ArenaStats {footprintBytes = fp, sealedArenaCount = IM.size s, compactionFailures = f, uncompactableTypeCount = Set.size u}
