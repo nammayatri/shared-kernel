@@ -386,5 +386,7 @@ profileFork tag child =
               IOP.IOProfEvent "meta" "fork" "start" tag now now (show tid) (Just (show parentTid)) True Nothing
             child
         )
-          -- the fork's allocation line must be written before 'forkFinished', which may close the file
-          `C.finally` liftIO (IOP.recordForkEnd profiler tag >> IOP.forkFinished profiler)
+          -- the fork's allocation line must be written before 'forkFinished', which may close the file; the inner
+          -- 'finally' still runs 'forkFinished' if that write is interrupted (e.g. the fork is killed while it waits
+          -- for the file), so the fork count is always released and the file still gets closed
+          `C.finally` liftIO (IOP.recordForkEnd profiler tag `C.finally` IOP.forkFinished profiler)
