@@ -219,13 +219,13 @@ instance {-# OVERLAPPABLE #-} IOLogging.HasLog r => Log (FlowR r) where
       Nothing -> action
       Just profiler -> do
         t0 <- liftIO IOP.nowMs
-        a0 <- liftIO $ IOP.allocCounter profiler -- Nothing unless IO_MEMPROFILE_DIR is set
+        allocBefore <- liftIO $ IOP.allocCounter profiler -- Nothing unless IO_MEMPROFILE_DIR is set
         res <- action
-        a1 <- liftIO $ IOP.allocCounter profiler
+        allocAfter <- liftIO $ IOP.allocCounter profiler
         t1 <- liftIO IOP.nowMs
         tid <- liftIO myThreadId
         liftIO . IOP.recordIOEvent profiler $
-          IOP.IOProfEvent "logical" kind op target t0 t1 (show tid) Nothing True (IOP.allocBetween a0 a1)
+          IOP.IOProfEvent "logical" kind op target t0 t1 (show tid) Nothing True (IOP.allocBetween allocBefore allocAfter)
         pure res
 
 instance MonadTime (FlowR r) where
