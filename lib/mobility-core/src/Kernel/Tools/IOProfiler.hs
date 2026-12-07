@@ -12,7 +12,8 @@
 --     'EulerHS.Extra.IOProfile.IOProfileSink' built by 'profilerSink'.
 --
 -- The file is closed, and one @IO_PROFILE@ summary line is logged, once the
--- response has been sent and every forked thread of the request has finished.
+-- response has been sent and every forked thread of the request has finished,
+-- or 'forkWaitMicros' after the response if some fork is still running then.
 module Kernel.Tools.IOProfiler
   ( IOProfiler,
     IOProfEvent (..),
@@ -26,6 +27,7 @@ module Kernel.Tools.IOProfiler
   )
 where
 
+import Control.Concurrent (forkIO)
 import qualified Control.Concurrent.MVar as MV
 import qualified Control.Exception as E
 import qualified Data.Aeson as A
@@ -171,10 +173,18 @@ forkFinished p = do
   IR.atomicModifyIORef' p.ipState $ \s -> (s {psActiveForks = s.psActiveForks - 1}, ())
   finishIfDone p
 
+-- | How long to wait, after the response, for forks that are still running. A fork that never ends
+-- (a long-lived loop) would otherwise keep the file open and the summary unlogged for ever.
+forkWaitMicros :: Int
+forkWaitMicros = 30 * 1000 * 1000
+
 markResponded :: IOProfiler -> IO ()
 markResponded p = do
   IR.atomicModifyIORef' p.ipState $ \s -> (s {psResponded = True}, ())
   finishIfDone p
+  -- Forks still running: close anyway after 'forkWaitMicros'. Does nothing if they finish first.
+  forksLeft <- psActiveForks <$> IR.readIORef p.ipState
+  when (forksLeft > 0) . void . forkIO $ (threadDelay forkWaitMicros >> finishAfterWait p) `catchAny` \_ -> pure ()
 
 -- | Logs the summary and closes the file exactly once, when the response has
 -- been sent and no forked thread is still running.
@@ -184,16 +194,34 @@ finishIfDone p = do
     if s.psResponded && s.psActiveForks <= 0 && not s.psFinished
       then (s {psFinished = True}, True)
       else (s, False)
-  when shouldFinish $ do
-    ts <- IR.readIORef p.ipTotals
-    let summary =
-          A.object
-            [ "requestId" A..= p.ipRequestId,
-              "url" A..= p.ipUrl,
-              "file" A..= p.ipFilePath,
-              "totals" A..= M.map (\(c, ms) -> A.object ["count" A..= c, "ms" A..= ms]) ts
-            ]
-    p.ipLogSummary . decodeUtf8 . BL.toStrict $ A.encode summary
-    MV.modifyMVar_ p.ipHandle $ \case
-      Nothing -> pure Nothing
-      Just h -> IO.hClose h >> pure Nothing
+  when shouldFinish $ writeSummaryAndClose p
+
+-- | Called 'forkWaitMicros' after the response: if forks are still running, writes one
+-- @meta/timeout@ line naming how many, then logs the summary and closes the file. Events those forks
+-- record later are dropped (writes to a closed profile are no-ops).
+finishAfterWait :: IOProfiler -> IO ()
+finishAfterWait p = do
+  mbForksLeft <- IR.atomicModifyIORef' p.ipState $ \s ->
+    if s.psFinished
+      then (s, Nothing)
+      else (s {psFinished = True}, Just s.psActiveForks)
+  whenJust mbForksLeft $ \forksLeft -> do
+    now <- nowMs
+    recordIOEvent p $
+      IOProfEvent "meta" "timeout" "close" (show forksLeft <> " forks still running") now now "" Nothing False
+    writeSummaryAndClose p
+
+writeSummaryAndClose :: IOProfiler -> IO ()
+writeSummaryAndClose p = do
+  ts <- IR.readIORef p.ipTotals
+  let summary =
+        A.object
+          [ "requestId" A..= p.ipRequestId,
+            "url" A..= p.ipUrl,
+            "file" A..= p.ipFilePath,
+            "totals" A..= M.map (\(c, ms) -> A.object ["count" A..= c, "ms" A..= ms]) ts
+          ]
+  p.ipLogSummary . decodeUtf8 . BL.toStrict $ A.encode summary
+  MV.modifyMVar_ p.ipHandle $ \case
+    Nothing -> pure Nothing
+    Just h -> IO.hClose h >> pure Nothing
