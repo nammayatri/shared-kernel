@@ -233,24 +233,25 @@ forkFinished p = do
 -- close the file). Writes the bytes the whole thread allocated: its counter started at 0, so minus the
 -- counter is the total. Does nothing unless this profiler measures memory.
 recordForkEnd :: IOProfiler -> Text -> IO ()
-recordForkEnd p tag = when p.ipMeasureAlloc $ do
-  tid <- myThreadId
-  now <- nowMs
-  used <- negate <$> getAllocationCounter
-  recordIOEvent p $ IOProfEvent "meta" "alloc" "fork-end" tag now now (show tid) Nothing True (Just used)
+recordForkEnd p tag = recordAllocLine p "fork-end" tag negate
 
 -- | Call on the thread that created the profiler, once the response is out. When measuring memory it
 -- first writes the bytes that thread allocated since the profiler was made; that line must come
 -- before 'finishIfDone', which can close the file.
 markResponded :: IOProfiler -> IO ()
 markResponded p = do
-  when p.ipMeasureAlloc $ do
-    allocNow <- getAllocationCounter
-    tid <- myThreadId
-    now <- nowMs
-    recordIOEvent p $ IOProfEvent "meta" "alloc" "request-end" "" now now (show tid) Nothing True (Just (p.ipAllocStart - allocNow))
+  recordAllocLine p "request-end" "" (p.ipAllocStart -)
   IR.atomicModifyIORef' p.ipState $ \s -> (s {psResponded = True}, ())
   finishIfDone p
+
+-- | Writes one @meta/alloc/<op>@ line on the current thread, its bytes computed from the thread's
+-- allocation counter read now. Does nothing unless this profiler measures memory.
+recordAllocLine :: IOProfiler -> Text -> Text -> (Int64 -> Int64) -> IO ()
+recordAllocLine p op target bytesFromCounter = when p.ipMeasureAlloc $ do
+  counter <- getAllocationCounter
+  tid <- myThreadId
+  now <- nowMs
+  recordIOEvent p $ IOProfEvent "meta" "alloc" op target now now (show tid) Nothing True (Just (bytesFromCounter counter))
 
 -- | Logs the summary and closes the file exactly once, when the response has
 -- been sent and no forked thread is still running.
