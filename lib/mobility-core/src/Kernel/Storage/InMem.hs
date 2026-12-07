@@ -30,7 +30,7 @@ import EulerHS.Prelude
 import GHC.Clock (getMonotonicTimeNSec)
 import Kernel.Storage.Hedis.Config
 import Kernel.Storage.Hedis.Queries (runInMultiCloudRedisWrite, setExp)
-import Kernel.Storage.InMem.Arena (forgetArenas, newArenas, placeValue, planReclaim)
+import Kernel.Storage.InMem.Arena (ArenaStats (..), arenaStats, forgetArenas, newArenas, placeValue, planReclaim)
 import Kernel.Storage.InMem.Management.SidecarClient (callRefresh, callRegisterKey)
 import Kernel.Storage.InMem.Management.Types (RegisterKeyRequest (..), SidecarRefreshRequest (..))
 import Kernel.Types.App (MonadFlow)
@@ -38,6 +38,7 @@ import Kernel.Types.CacheFlow
 import Kernel.Types.TryException (TryException)
 import Kernel.Utils.Time (Seconds, UTCTime, getCurrentTime, threadDelaySec)
 import qualified Network.HTTP.Client as HTTP
+import qualified Prometheus as Prom
 import Servant.Client (parseBaseUrl)
 import qualified System.Environment as Se
 import Text.Hex (encodeHex)
@@ -174,11 +175,20 @@ inMemCleanupThread mbHedisEnv inMemEnv lastAppliedForceCleanup = do
     `catch` \(e :: SomeException) -> putStrLn ("inMemCleanupThread: cycle failed: " <> show e :: String)
   threadDelaySec $ 60
 
--- | One cleanup cycle. Decisions that need the whole map (LRU ordering) are
--- computed on a snapshot, but removal is applied with an atomic modify of the
--- LIVE map — the previous read-compute-writeIORef sequence silently deleted
--- every insert that landed during the sweep window (which grew with cache
--- size, making pods age faster the bigger their cache got).
+-- | One cleanup cycle:
+--
+-- 1. drop expired entries (and any forced-cleanup match),
+-- 2. reclaim arenas (forget empty ones, defragment sparse ones),
+-- 3. if the cache's real footprint is over 'maxInMemSize', drop the least
+--    recently used entries and reclaim again.
+--
+-- The footprint is arena bytes, live and dead, plus the entries kept on the
+-- heap. Capping live bytes alone let dead arena bytes grow unchecked: with
+-- arenas defragmented only below half live, a 1 GB cap allowed ~2 GB.
+--
+-- Decisions that need the whole map (LRU ordering) are computed on a
+-- snapshot, but removal is applied with an atomic modify of the LIVE map, so
+-- inserts that land during the sweep are kept.
 inMemCleanupCycle :: Maybe HedisEnv -> InMemEnv -> IORef (Maybe ByteString) -> IO ()
 inMemCleanupCycle mbHedisEnv inMemEnv lastAppliedForceCleanup = do
   let inMemCache = inMemEnv.inMemHashMap
@@ -189,40 +199,35 @@ inMemCleanupCycle mbHedisEnv inMemEnv lastAppliedForceCleanup = do
   now <- getMonotonicTimeNSec
   snapshot <- readIORef inMemCache
   let isExpired keyInfo = keyInfo.expiresAt < now
-      liveEntries = HM.filter (not . isExpired) (cache snapshot)
-      liveSize = foldl' (\acc keyInfo -> acc + keyInfo.cacheDataSize) 0 (HM.elems liveEntries)
-      anyExpired = HM.size liveEntries < HM.size (cache snapshot)
-      -- LRU eviction set, decided on the snapshot (needs a full sort — too
-      -- heavy to run inside the atomic section).
-      lruDropSet =
-        if liveSize > maxInMemSize
-          then
-            let targetSize = floor (fromIntegral maxInMemSize * 0.75 :: Double) :: Bytes
-                newestFirst = reverse $ sortOn (\(_, InMemKeyInfo {lastUsed}) -> lastUsed) $ HM.toList liveEntries
-                (_, dropped) =
-                  foldl'
-                    ( \(acc, drops) (k, InMemKeyInfo {cacheDataSize}) ->
-                        if cacheDataSize + acc <= targetSize
-                          then (acc + cacheDataSize, drops)
-                          else (acc, HS.insert k drops)
-                    )
-                    (0, HS.empty)
-                    newestFirst
-             in dropped
-          else HS.empty
+      anyExpired = any isExpired (HM.elems (cache snapshot))
       matchesForce k = case mbForceCleanup of
         Just (Just cleanupKeyPrefix) -> cleanupKeyPrefix `T.isInfixOf` k
         Just Nothing -> True -- full wipe requested
         Nothing -> False
-      -- TTL is re-checked against the entry actually in the live map, so a
-      -- key recached during the sweep (fresh createdAt) is kept.
-      shouldDrop k v = isExpired v || k `HS.member` lruDropSet || matchesForce k
-  when (anyExpired || not (HS.null lruDropSet) || isJust mbForceCleanup) $
-    atomicModifyIORef' inMemCache $ \cur ->
-      let newCache = HM.filterWithKey (\k v -> not (shouldDrop k v)) (cache cur)
-          newSize = foldl' (\acc keyInfo -> acc + keyInfo.cacheDataSize) 0 (HM.elems newCache)
-       in (newCache `seq` InMemCacheInfo {cache = newCache, cacheSize = newSize, createdAt = cur.createdAt}, ())
+  -- TTL is re-checked against the entry actually in the live map, so a key
+  -- recached during the sweep (fresh expiresAt) is kept.
+  when (anyExpired || isJust mbForceCleanup) $
+    dropEntries inMemCache (\k v -> isExpired v || matchesForce k)
   reclaimArenas inMemEnv
+  usage <- cacheFootprint inMemEnv
+  when (usage > maxInMemSize) $ do
+    live <- readIORef inMemCache
+    let targetSize = floor (fromIntegral maxInMemSize * 0.75 :: Double) :: Bytes
+        excess = usage - targetSize
+        oldestFirst = sortOn (\(_, InMemKeyInfo {lastUsed}) -> lastUsed) $ HM.toList (cache live)
+        (_, lruDropSet) =
+          foldl'
+            ( \(freed, drops) (k, InMemKeyInfo {cacheDataSize}) ->
+                if freed >= excess
+                  then (freed, drops)
+                  else (freed + cacheDataSize, HS.insert k drops)
+            )
+            (0, HS.empty)
+            oldestFirst
+    unless (HS.null lruDropSet) $ do
+      dropEntries inMemCache (\k _ -> k `HS.member` lruDropSet)
+      reclaimArenas inMemEnv
+  publishInMemMetrics inMemEnv
   where
     -- Just (Just prefix) = clean keys matching prefix; Just Nothing = full
     -- wipe; Nothing = no (new) flag. Each flag value is applied once — its
@@ -263,20 +268,64 @@ reclaimArenas inMemEnv = do
   entries <- HM.toList . cache <$> readIORef inMemCache
   let liveBy = IM.fromListWith (+) [(ki.arenaId, fromIntegral ki.cacheDataSize) | (_, ki) <- entries, ki.arenaId >= 0]
   (emptyArenas, sparse) <- planReclaim arenas liveBy
-  forM_ [(k, ki) | (k, ki) <- entries, ki.arenaId `IS.member` sparse] $ \(k, ki) ->
+  unmoved <- forM [(k, ki) | (k, ki) <- entries, ki.arenaId `IS.member` sparse] $ \(k, ki) ->
     case cachedValue ki of
       InMemValue a -> do
         placed <- placeValue arenas a
         case placed of
-          Nothing -> pure () -- compacted once already, so cannot fail
-          Just (moved, arena, bytes) ->
+          -- Not moved: the entry still points into this arena, so it must stay
+          -- tracked (and counted). Forgetting it would pin an untracked arena
+          -- until the entry expires.
+          Nothing -> pure (Just ki.arenaId)
+          Just (moved, arena, bytes) -> do
             atomicModifyIORef' inMemCache $ \cur ->
               let adjustEntry i
                     | i.entryGen == ki.entryGen = i {cachedValue = InMemValue moved, arenaId = arena, cacheDataSize = fromIntegral bytes}
                     | otherwise = i
                   newCache = HM.adjust adjustEntry k (cache cur)
                in (newCache `seq` cur {cache = newCache}, ())
-  forgetArenas arenas (IS.fromList emptyArenas <> sparse)
+            pure Nothing
+  let keep = IS.fromList (catMaybes unmoved)
+  forgetArenas arenas (IS.fromList emptyArenas <> (sparse `IS.difference` keep))
+
+dropEntries :: IORef InMemCacheInfo -> (Text -> InMemKeyInfo -> Bool) -> IO ()
+dropEntries inMemCache shouldDrop =
+  atomicModifyIORef' inMemCache $ \cur ->
+    let newCache = HM.filterWithKey (\k v -> not (shouldDrop k v)) (cache cur)
+        newSize = foldl' (\acc keyInfo -> acc + keyInfo.cacheDataSize) 0 (HM.elems newCache)
+     in (newCache `seq` InMemCacheInfo {cache = newCache, cacheSize = newSize, createdAt = cur.createdAt}, ())
+
+-- | What the cache really holds: arena bytes (live and dead) plus the
+-- entries kept on the heap (sized by their JSON encoding).
+cacheFootprint :: InMemEnv -> IO Bytes
+cacheFootprint inMemEnv = do
+  stats <- arenaStats inMemEnv.inMemArenas
+  entries <- HM.elems . cache <$> readIORef inMemEnv.inMemHashMap
+  let heapBytes = foldl' (\acc ki -> if ki.arenaId < 0 then acc + ki.cacheDataSize else acc) 0 entries
+  pure (fromIntegral stats.footprintBytes + heapBytes)
+
+{-# NOINLINE inMemCacheGauge #-}
+inMemCacheGauge :: Prom.Vector Prom.Label1 Prom.Gauge
+inMemCacheGauge =
+  Prom.unsafeRegister $
+    Prom.vector "stat" $
+      Prom.gauge (Prom.Info "inmem_cache" "In-memory cache state, refreshed every cleanup cycle: live_bytes, heap_bytes, arena_footprint_bytes, arena_dead_bytes, entries, sealed_arenas, compaction_failures, uncompactable_types")
+
+publishInMemMetrics :: InMemEnv -> IO ()
+publishInMemMetrics inMemEnv = do
+  stats <- arenaStats inMemEnv.inMemArenas
+  entries <- HM.elems . cache <$> readIORef inMemEnv.inMemHashMap
+  let arenaLive = foldl' (\acc ki -> if ki.arenaId >= 0 then acc + ki.cacheDataSize else acc) 0 entries
+      heapBytes = foldl' (\acc ki -> if ki.arenaId < 0 then acc + ki.cacheDataSize else acc) 0 entries
+      setStat stat v = Prom.withLabel inMemCacheGauge stat (`Prom.setGauge` v)
+  setStat "live_bytes" (fromIntegral (arenaLive + heapBytes))
+  setStat "heap_bytes" (fromIntegral heapBytes)
+  setStat "arena_footprint_bytes" (fromIntegral stats.footprintBytes)
+  setStat "arena_dead_bytes" (fromIntegral (max 0 (fromIntegral stats.footprintBytes - arenaLive)))
+  setStat "entries" (fromIntegral (length entries))
+  setStat "sealed_arenas" (fromIntegral stats.sealedArenaCount)
+  setStat "compaction_failures" (fromIntegral stats.compactionFailures)
+  setStat "uncompactable_types" (fromIntegral stats.uncompactableTypeCount)
 
 setupInMemEnv :: InMemConfig -> Maybe HedisEnv -> IO InMemEnv
 setupInMemEnv inMemConfig mbHedisEnv = do
