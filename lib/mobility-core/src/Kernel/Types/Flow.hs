@@ -214,16 +214,19 @@ instance MonadIO (FlowR r) where
 instance {-# OVERLAPPABLE #-} IOLogging.HasLog r => Log (FlowR r) where
   logOutput = IOLogging.logOutputImplementation
   withLogTag lc (FlowR flowR) = FlowR $ IOLogging.withLogTagImplementation lc flowR
-  withIOProfile kind op target action =
+  withIOProfileChecked kind op target isOk action =
     asks (.loggerEnv.ioProfiler) >>= \case
       Nothing -> action
       Just profiler -> do
         t0 <- liftIO IOP.nowMs
-        res <- action
-        t1 <- liftIO IOP.nowMs
-        tid <- liftIO myThreadId
-        liftIO . IOP.recordIOEvent profiler $
-          IOP.IOProfEvent "logical" kind op target t0 t1 (show tid) Nothing True
+        let record ok = do
+              t1 <- liftIO IOP.nowMs
+              tid <- liftIO myThreadId
+              liftIO . IOP.recordIOEvent profiler $
+                IOP.IOProfEvent "logical" kind op target t0 t1 (show tid) Nothing ok
+        -- a call that throws is recorded as failed (ok = false), then the exception goes on as before
+        res <- action `C.onException` record False
+        record (isOk res)
         pure res
 
 instance MonadTime (FlowR r) where
