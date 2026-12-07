@@ -214,18 +214,21 @@ instance MonadIO (FlowR r) where
 instance {-# OVERLAPPABLE #-} IOLogging.HasLog r => Log (FlowR r) where
   logOutput = IOLogging.logOutputImplementation
   withLogTag lc (FlowR flowR) = FlowR $ IOLogging.withLogTagImplementation lc flowR
-  withIOProfile kind op target action =
+  withIOProfileChecked kind op target isOk action =
     asks (.loggerEnv.ioProfiler) >>= \case
       Nothing -> action
       Just profiler -> do
         t0 <- liftIO IOP.nowMs
         allocBefore <- liftIO $ IOP.allocCounter profiler -- Nothing unless IO_MEMPROFILE_DIR is set
-        res <- action
-        allocAfter <- liftIO $ IOP.allocCounter profiler
-        t1 <- liftIO IOP.nowMs
-        tid <- liftIO myThreadId
-        liftIO . IOP.recordIOEvent profiler $
-          IOP.IOProfEvent "logical" kind op target t0 t1 (show tid) Nothing True (IOP.allocBetween allocBefore allocAfter)
+        let record ok = do
+              allocAfter <- liftIO $ IOP.allocCounter profiler
+              t1 <- liftIO IOP.nowMs
+              tid <- liftIO myThreadId
+              liftIO . IOP.recordIOEvent profiler $
+                IOP.IOProfEvent "logical" kind op target t0 t1 (show tid) Nothing ok (IOP.allocBetween allocBefore allocAfter)
+        -- a call that throws is recorded as failed (ok = false), then the exception goes on as before
+        res <- action `C.onException` record False
+        record (isOk res)
         pure res
 
 instance MonadTime (FlowR r) where
@@ -386,7 +389,7 @@ profileFork tag child =
               IOP.IOProfEvent "meta" "fork" "start" tag now now (show tid) (Just (show parentTid)) True Nothing
             child
         )
-          -- the fork's allocation line must be written before 'forkFinished', which may close the file; the inner
-          -- 'finally' still runs 'forkFinished' if that write is interrupted (e.g. the fork is killed while it waits
-          -- for the file), so the fork count is always released and the file still gets closed
+          -- the fork's allocation line must be recorded before 'forkFinished', which may write the events out; the
+          -- inner 'finally' still runs 'forkFinished' if recording that line fails or is interrupted, so the fork
+          -- count is always released and the profile still gets written
           `C.finally` liftIO (IOP.recordForkEnd profiler tag `C.finally` IOP.forkFinished profiler)

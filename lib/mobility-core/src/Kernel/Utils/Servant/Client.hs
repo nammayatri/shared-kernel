@@ -157,7 +157,7 @@ callAPI' mbManagerSelector baseUrl eulerClient desc api =
             Just requestId -> withHeaders [("x-request-id", requestId)] eulerClient
             Nothing -> eulerClient
     res <-
-      withIOProfile "http" "callAPI" (desc <> " " <> buildSanitizedUrl) $
+      withIOProfileChecked "http" "callAPI" (desc <> " " <> buildSanitizedUrl) isRight $
         measuringDuration (Metrics.addRequestLatency buildSanitizedUrl desc) $
           L.callAPI' (Just managerSelector) baseUrl modifiedEulerClient
     case res of

@@ -3,18 +3,22 @@
 -- | Optional per-request IO profiler.
 --
 -- When the environment variable @IO_PROFILE_DIR@ is set, every request gets an
--- 'IOProfiler' that appends one JSON line per recorded event to
--- @<dir>/<requestId>.jsonl@. Setting @IO_MEMPROFILE_DIR@ instead gives the same
--- file plus the bytes the Haskell code allocated in every step (see
--- 'newIOProfilerFromEnv'). Both are off when unset. Events come from two places:
+-- 'IOProfiler' that collects one JSON line per recorded event and writes them
+-- all to @<dir>/<requestId>.jsonl@ at the end (see below), so the request never
+-- waits on the disk. Setting @IO_MEMPROFILE_DIR@ instead gives the same file plus
+-- the bytes the Haskell code allocated in every step (see 'newIOProfilerFromEnv').
+-- Both are off when unset. Events come from two places:
 --
 --   * shared-kernel's own hooks (Redis, DB, HTTP, Kafka, in-mem cache, timed
 --     steps, forks), recorded through 'Kernel.Types.Logging.withIOProfile';
 --   * euler-hs, which reports every physical SQL / KV-Redis call to the
 --     'EulerHS.Extra.IOProfile.IOProfileSink' built by 'profilerSink'.
 --
--- The file is closed, and one @IO_PROFILE@ summary line is logged, once the
--- response has been sent and every forked thread of the request has finished.
+-- The events are written, followed by one @meta/write@ line with the time the
+-- write took, and one @IO_PROFILE@ summary line is logged, once the response has
+-- been sent and every forked thread of the request has finished, or
+-- 'forkWaitMicros' after the response if some fork is still running then.
+-- Events still in memory when the process dies are lost.
 module Kernel.Tools.IOProfiler
   ( IOProfiler,
     IOProfEvent (..),
@@ -31,9 +35,7 @@ module Kernel.Tools.IOProfiler
   )
 where
 
-import Control.Concurrent (myThreadId)
-import qualified Control.Concurrent.MVar as MV
-import qualified Control.Exception as E
+import Control.Concurrent (forkIO, myThreadId)
 import qualified Data.Aeson as A
 import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.Char (isAlphaNum)
@@ -61,8 +63,9 @@ data IOProfiler = IOProfiler
   { ipRequestId :: Text,
     ipUrl :: Text,
     ipFilePath :: FilePath,
-    -- | 'Nothing' once the file has been closed.
-    ipHandle :: MV.MVar (Maybe IO.Handle),
+    -- | Events recorded so far, newest first. 'Nothing' once they have been written: later events
+    -- are dropped.
+    ipEvents :: IR.IORef (Maybe [IOProfEvent]),
     -- | "layer/kind" -> (call count, summed ms)
     ipTotals :: IR.IORef (M.Map Text (Int, Double)),
     ipState :: IR.IORef ProfState,
@@ -159,47 +162,36 @@ newIOProfiler mode dir reqId reqUrl logSummary = (Just <$> acquire) `catchAny` \
       let safeName = T.unpack . T.take 64 $ T.filter (\c -> isAlphaNum c || c == '-' || c == '_') reqId
       suffix <- T.unpack . T.take 8 . UUID.toText <$> UUID.nextRandom
       let path = dir <> "/" <> (if null safeName then "unknown" else safeName) <> "-" <> suffix <> ".jsonl"
-      h <- IO.openFile path IO.WriteMode
-      ( do
-          IO.hSetEncoding h IO.utf8
-          hVar <- MV.newMVar (Just h)
-          totalsRef <- IR.newIORef M.empty
-          stateRef <- IR.newIORef (ProfState 0 False False)
-          startedAt <- nowMs
-          allocStart <- case mode of
-            IOAndMemory -> Just <$> getAllocationCounter
-            IOOnly -> pure Nothing
-          let p =
-                IOProfiler
-                  { ipRequestId = reqId,
-                    ipUrl = reqUrl,
-                    ipFilePath = path,
-                    ipHandle = hVar,
-                    ipTotals = totalsRef,
-                    ipState = stateRef,
-                    ipLogSummary = logSummary,
-                    ipAllocStart = allocStart
-                  }
-          writeLine p (A.object ["kind" A..= ("request" :: Text), "requestId" A..= reqId, "url" A..= reqUrl, "start" A..= startedAt])
-          pure p
-        )
-        `E.onException` IO.hClose h
+      startedAt <- nowMs
+      -- The header is written now, before the request does any work, so an unwritable file is found
+      -- here; the events are appended at the end.
+      IO.withFile path IO.WriteMode $ \h -> do
+        IO.hSetEncoding h IO.utf8
+        BL.hPutStrLn h $ A.encode (A.object ["kind" A..= ("request" :: Text), "requestId" A..= reqId, "url" A..= reqUrl, "start" A..= startedAt])
+      eventsRef <- IR.newIORef (Just [])
+      totalsRef <- IR.newIORef M.empty
+      stateRef <- IR.newIORef (ProfState 0 False False)
+      allocStart <- case mode of
+        IOAndMemory -> Just <$> getAllocationCounter
+        IOOnly -> pure Nothing
+      pure
+        IOProfiler
+          { ipRequestId = reqId,
+            ipUrl = reqUrl,
+            ipFilePath = path,
+            ipEvents = eventsRef,
+            ipTotals = totalsRef,
+            ipState = stateRef,
+            ipLogSummary = logSummary,
+            ipAllocStart = allocStart
+          }
 
--- | Appends one line. A failing write (full disk, ...) must not reach the application: the profile
--- of this request is dropped from then on (handle closed, later writes are no-ops). Only synchronous
--- exceptions are caught ('catchAny' rethrows asynchronous ones such as cancellation).
-writeLine :: A.ToJSON a => IOProfiler -> a -> IO ()
-writeLine p v = MV.modifyMVar_ p.ipHandle $ \case
-  Nothing -> pure Nothing
-  Just h ->
-    (BL.hPutStrLn h (A.encode v) >> IO.hFlush h >> pure (Just h))
-      `catchAny` \_ -> (IO.hClose h `catchAny` \_ -> pure ()) >> pure Nothing
-
+-- | Keeps the event in memory (no disk access on the request path) and adds it to the totals.
 recordIOEvent :: IOProfiler -> IOProfEvent -> IO ()
 recordIOEvent p e = do
   IR.atomicModifyIORef' p.ipTotals $ \m ->
     (M.insertWith add (e.layer <> "/" <> e.kind) (1, e.endMs - e.startMs) m, ())
-  writeLine p e
+  IR.atomicModifyIORef' p.ipEvents $ \evs -> ((e :) <$> evs, ())
   where
     add (c1, t1) (c2, t2) = (c1 + c2, t1 + t2)
 
@@ -231,21 +223,30 @@ forkFinished p = do
   finishIfDone p
 
 -- | Call as the last thing a forked thread does, on that thread and BEFORE 'forkFinished' (which may
--- close the file). Writes the bytes the whole thread allocated: its counter started at 0, so minus the
--- counter is the total. Does nothing unless this profiler measures memory.
+-- write the events out, after which later lines are dropped). Records the bytes the whole thread
+-- allocated: its counter started at 0, so minus the counter is the total. Does nothing unless this
+-- profiler measures memory.
 recordForkEnd :: IOProfiler -> Text -> IO ()
 recordForkEnd p tag = recordAllocLine p "fork-end" tag (\_ counter -> negate counter)
 
+-- | How long to wait, after the response, for forks that are still running. A fork that never ends
+-- (a long-lived loop) would otherwise keep the file open and the summary unlogged for ever.
+forkWaitMicros :: Int
+forkWaitMicros = 30 * 1000 * 1000
+
 -- | Call on the thread that created the profiler, once the response is out. When measuring memory it
--- first writes the bytes that thread allocated since the profiler was made; that line must come
--- before 'finishIfDone', which can close the file.
+-- first records the bytes that thread allocated since the profiler was made; that line must come
+-- before 'finishIfDone', which can write the events out.
 markResponded :: IOProfiler -> IO ()
 markResponded p = do
   recordAllocLine p "request-end" "" (-)
   IR.atomicModifyIORef' p.ipState $ \s -> (s {psResponded = True}, ())
   finishIfDone p
+  -- Forks still running: finish anyway after 'forkWaitMicros'. Does nothing if they finish first.
+  forksLeft <- psActiveForks <$> IR.readIORef p.ipState
+  when (forksLeft > 0) . void . forkIO $ (threadDelay forkWaitMicros >> finishAfterWait p) `catchAny` \_ -> pure ()
 
--- | Writes one @meta/alloc/<op>@ line on the current thread, its bytes computed from 'ipAllocStart'
+-- | Records one @meta/alloc/<op>@ line on the current thread, its bytes computed from 'ipAllocStart'
 -- and the thread's allocation counter read now. Does nothing unless this profiler measures memory.
 recordAllocLine :: IOProfiler -> Text -> Text -> (Int64 -> Int64 -> Int64) -> IO ()
 recordAllocLine p op target bytes = whenJust p.ipAllocStart $ \allocStart -> do
@@ -254,7 +255,7 @@ recordAllocLine p op target bytes = whenJust p.ipAllocStart $ \allocStart -> do
   now <- nowMs
   recordIOEvent p $ IOProfEvent "meta" "alloc" op target now now (show tid) Nothing True (Just (bytes allocStart counter))
 
--- | Logs the summary and closes the file exactly once, when the response has
+-- | Writes the events and logs the summary exactly once, when the response has
 -- been sent and no forked thread is still running.
 finishIfDone :: IOProfiler -> IO ()
 finishIfDone p = do
@@ -262,16 +263,49 @@ finishIfDone p = do
     if s.psResponded && s.psActiveForks <= 0 && not s.psFinished
       then (s {psFinished = True}, True)
       else (s, False)
-  when shouldFinish $ do
-    ts <- IR.readIORef p.ipTotals
-    let summary =
-          A.object
-            [ "requestId" A..= p.ipRequestId,
-              "url" A..= p.ipUrl,
-              "file" A..= p.ipFilePath,
-              "totals" A..= M.map (\(c, ms) -> A.object ["count" A..= c, "ms" A..= ms]) ts
-            ]
-    p.ipLogSummary . decodeUtf8 . BL.toStrict $ A.encode summary
-    MV.modifyMVar_ p.ipHandle $ \case
-      Nothing -> pure Nothing
-      Just h -> IO.hClose h >> pure Nothing
+  when shouldFinish $ writeEventsAndSummary p
+
+-- | Called 'forkWaitMicros' after the response: if forks are still running, writes one
+-- @meta/timeout@ line naming how many, then writes the events and logs the summary. Events those forks
+-- record later are dropped (the events have been written by then).
+finishAfterWait :: IOProfiler -> IO ()
+finishAfterWait p = do
+  mbForksLeft <- IR.atomicModifyIORef' p.ipState $ \s ->
+    if s.psFinished
+      then (s, Nothing)
+      else (s {psFinished = True}, Just s.psActiveForks)
+  whenJust mbForksLeft $ \forksLeft -> do
+    now <- nowMs
+    recordIOEvent p $
+      IOProfEvent "meta" "timeout" "close" (show forksLeft <> " forks still running") now now "" Nothing False Nothing
+    writeEventsAndSummary p
+
+-- | Writes every event kept in memory, then one @meta/write@ line with the time that write took (not
+-- added to the totals: it is the profiler's own cost, after the response), then logs the summary.
+-- A failing write (full disk, ...) must not reach the application: the events are dropped and the
+-- summary says so. Only synchronous exceptions are caught ('catchAny' rethrows asynchronous ones).
+writeEventsAndSummary :: IOProfiler -> IO ()
+writeEventsAndSummary p = do
+  mbEvents <- IR.atomicModifyIORef' p.ipEvents (Nothing,)
+  let events = reverse (fromMaybe [] mbEvents)
+  t0 <- nowMs
+  written <-
+    ( IO.withFile p.ipFilePath IO.AppendMode $ \h -> do
+        IO.hSetEncoding h IO.utf8
+        mapM_ (BL.hPutStrLn h . A.encode) events
+        t1 <- nowMs
+        BL.hPutStrLn h . A.encode $ IOProfEvent "meta" "write" "events" (show (length events) <> " events") t0 t1 "" Nothing True Nothing
+        pure (Just (t1 - t0))
+      )
+      `catchAny` \_ -> pure Nothing
+  ts <- IR.readIORef p.ipTotals
+  let summary =
+        A.object
+          [ "requestId" A..= p.ipRequestId,
+            "url" A..= p.ipUrl,
+            "file" A..= p.ipFilePath,
+            "events" A..= length events,
+            "writeMs" A..= written,
+            "totals" A..= M.map (\(c, ms) -> A.object ["count" A..= c, "ms" A..= ms]) ts
+          ]
+  p.ipLogSummary . decodeUtf8 . BL.toStrict $ A.encode summary
