@@ -137,7 +137,8 @@ createTicket config req = do
     IT.CreateTicketResp
       { ticketId = resp.ticketId,
         status = IT.Open,
-        requesterId = Nothing
+        requesterId = Nothing,
+        ticketDisplayId = Just resp.xyneId
       }
 
 updateTicket ::

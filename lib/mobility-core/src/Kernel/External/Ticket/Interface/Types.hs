@@ -42,7 +42,10 @@ data TicketStatus = Open | Pending | Solved | Closed | Reopened
 data CreateTicketResp = CreateTicketResp
   { ticketId :: Text,
     status :: TicketStatus,
-    requesterId :: Maybe Text
+    requesterId :: Maybe Text,
+    -- | Human-facing ticket number shown on the provider's dashboard, when it
+    -- differs from 'ticketId' (Xyne's \"NY-…\" number).
+    ticketDisplayId :: Maybe Text
   }
   deriving (Show, Eq, Generic, ToJSON, FromJSON, ToSchema)
 
