@@ -27,7 +27,7 @@ import Kernel.Utils.Logging
 throwError :: (HasCallStack, MonadThrow m, Log m, IsBaseException e) => e -> m b
 throwError exc = do
   let someExc = toException exc
-  logWarning $ makeLogSomeException someExc
+  (if hasLogDetail someExc then logError else logWarning) $ makeLogSomeException someExc
   logCallStack
   throwM someExc
   where
