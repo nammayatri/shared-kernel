@@ -51,7 +51,7 @@ instanceExceptionWithParent 'HTTPException ''AuthError
 
 instance IsBaseError AuthError where
   toMessage = \case
-    TokenNotFound tokenId -> Just $ "Token with tokenId \"" <> show tokenId <> "\" not found."
+    TokenNotFound _ -> Just "Token not found."
     InvalidToken token -> Just $ "Invalid token: " <> token
     AuthBlocked reason -> Just $ "Authentication process blocked: " <> reason
     AccessDenied -> Just "You have no access to this operation."
@@ -146,8 +146,8 @@ instanceExceptionWithParent 'HTTPException ''VehicleError
 
 instance IsBaseError VehicleError where
   toMessage = \case
-    VehicleNotFound vehicleId -> Just $ "Vehicle with vehicleId \"" <> show vehicleId <> "\" not found."
-    VehicleDoesNotExist vehicleId -> Just $ "Vehicle with vehicleId \"" <> show vehicleId <> "\" not exist."
+    VehicleNotFound _ -> Just "Vehicle not found."
+    VehicleDoesNotExist _ -> Just "Vehicle does not exist."
     _ -> Nothing
 
 instance IsHTTPError VehicleError where
@@ -177,14 +177,14 @@ instanceExceptionWithParent 'HTTPException ''PersonError
 
 instance IsBaseError PersonError where
   toMessage = \case
-    PersonNotFound personId -> Just $ "Person with personId \"" <> show personId <> "\" not found."
-    PersonDoesNotExist personId -> Just $ "No person matches passed data \"" <> show personId <> "\" not exist."
+    PersonNotFound _ -> Just "Person not found."
+    PersonDoesNotExist _ -> Just "Person does not exist."
     PersonFieldNotPresent field -> Just $ "Required field " <> field <> " is null for this person."
     PersonWithPhoneNotFound phone -> Just $ "Person with mobile number \"" <> show phone <> "\" not found."
     PersonEmailExists -> Just "Email is already registered."
-    PersonCityInformationDoesNotExist searchKey -> Just $ "No person city information matches passed data " <> show searchKey <> "."
+    PersonCityInformationDoesNotExist _ -> Just "Person city information does not exist."
     PersonCityInformationNotFound searchKey -> Just $ "Person city information with personId \"" <> show searchKey <> "\" not found."
-    PersonMobileNumberIsNULL personId -> Just $ "Mobile Number is NULL for personId \"" <> personId
+    PersonMobileNumberIsNULL _ -> Just "Mobile number is not available for this person."
 
 instance IsHTTPError PersonError where
   toErrorCode = \case
@@ -242,11 +242,11 @@ instanceExceptionWithParent 'HTTPException ''MerchantError
 
 instance IsBaseError MerchantError where
   toMessage (MerchantNotFound merchantId) = Just $ "Merchant with merchantId \"" <> show merchantId <> "\" not found."
-  toMessage (MerchantDoesNotExist merchantId) = Just $ "No merchant matches passed data " <> show merchantId <> "."
+  toMessage (MerchantDoesNotExist _) = Just "Merchant does not exist."
   toMessage (MerchantServiceUsageConfigNotFound merchantOperatingCityId) = Just $ "MerchantServiceUsageConfig with merchantOperatingCityId \"" <> show merchantOperatingCityId <> "\" not found."
   toMessage (MerchantServiceConfigNotFound merchantId serviceType service) = Just $ "MerchantServiceConfig for " <> serviceType <> " service " <> service <> " with merchantId \"" <> merchantId <> "\" not found."
-  toMessage (MerchantOperatingCityNotFound merchantId) = Just $ "MerchantOperatingCity with merchantId \"" <> show merchantId <> "\" not found."
-  toMessage (MerchantOperatingCityDoesNotExist searchKey) = Just $ "No merchant operating city matches passed data " <> show searchKey <> "."
+  toMessage (MerchantOperatingCityNotFound _) = Just "Merchant operating city not found."
+  toMessage (MerchantOperatingCityDoesNotExist _) = Just "Merchant operating city does not exist."
 
 instance IsHTTPError MerchantError where
   toErrorCode = \case
@@ -334,8 +334,8 @@ instanceExceptionWithParent 'HTTPException ''SearchRequestError
 
 instance IsBaseError SearchRequestError where
   toMessage = \case
-    SearchRequestNotFound searchId -> Just $ "Search with searchId \"" <> show searchId <> "\"not found. "
-    SearchRequestDoesNotExist searchId -> Just $ "No case matches passed data \"<>" <> show searchId <> "\" not exist"
+    SearchRequestNotFound _ -> Just "Search request not found."
+    SearchRequestDoesNotExist _ -> Just "Search request does not exist."
     _ -> Nothing
 
 instance IsHTTPError SearchRequestError where
@@ -361,9 +361,9 @@ instanceExceptionWithParent 'HTTPException ''QuoteError
 
 instance IsBaseError QuoteError where
   toMessage = \case
-    QuoteNotFound quoteId -> Just $ "Quote with quoteId \"" <> show quoteId <> "\" not found. "
-    QuoteDoesNotExist quoteId -> Just $ "No quote matches passed data \"" <> show quoteId <> "\" not exist. "
-    QuoteExpired quoteId -> Just $ "Quote with quoteId \"" <> show quoteId <> "\" has already expired. "
+    QuoteNotFound _ -> Just "Quote not found."
+    QuoteDoesNotExist _ -> Just "Quote does not exist."
+    QuoteExpired _ -> Just "Quote has already expired."
     QuoteFieldNotPresent field -> Just $ "Required field " <> field <> " is null for this quote."
 
 instance IsHTTPError QuoteError where
@@ -411,10 +411,10 @@ instanceExceptionWithParent 'HTTPException ''BookingError
 
 instance IsBaseError BookingError where
   toMessage = \case
-    BookingNotFound bookingId -> Just $ "Booking with bookingId \"" <> show bookingId <> "\" not found. "
-    BookingDoesNotExist bookingId -> Just $ "No booking matches passed data \"" <> show bookingId <> "\" not exist. "
+    BookingNotFound _ -> Just "Booking not found."
+    BookingDoesNotExist _ -> Just "Booking does not exist."
     BookingFieldNotPresent field -> Just $ "Required field " <> field <> " is null for this booking."
-    BookingForRiderNotFound riderId -> Just $ "Booking with riderId \"" <> show riderId <> "\" not found. "
+    BookingForRiderNotFound _ -> Just "Booking not found for this rider."
     BookingInvalidStatus msg -> Just $ "Attempted to do some action in wrong booking status. " <> msg
     _ -> Nothing
 
@@ -450,13 +450,13 @@ instanceExceptionWithParent 'HTTPException ''RideError
 
 instance IsBaseError RideError where
   toMessage = \case
-    RideNotFound rideId -> Just $ "Ride with rideId \"" <> show rideId <> "\"not found. "
-    RideDoesNotExist rideId -> Just $ "No ride matches passed data \"" <> show rideId <> "\" not exist. "
+    RideNotFound _ -> Just "Ride not found."
+    RideDoesNotExist _ -> Just "Ride does not exist."
     RideFieldNotPresent field -> Just $ "Required field " <> field <> " is null for this ride."
     RideWithBookingIdNotFound bookingId -> Just $ "Ride with booking id \"" <> show bookingId <> "\"not found. "
-    RideForDriverNotFound driverId -> Just $ "Ride for driver id \"" <> show driverId <> "\"not found. "
+    RideForDriverNotFound _ -> Just "Ride not found for this driver."
     RideInvalidStatus msg -> Just $ "Attempted to do some action in wrong ride status. " <> msg
-    DriverNotAtPickupLocation driverId -> Just $ "Driver id \"" <> show driverId <> "\" has not reached the pickup location."
+    DriverNotAtPickupLocation _ -> Just "You have not reached the pickup location."
 
 instance IsHTTPError RideError where
   toErrorCode = \case
@@ -630,7 +630,7 @@ instanceExceptionWithParent 'HTTPException ''SpecialZoneError
 
 instance IsBaseError SpecialZoneError where
   toMessage = \case
-    OtpNotFoundForSpecialZoneBooking bookingId -> Just $ "No otp found for special zone booking with \"" <> bookingId <> "\"bookingId"
+    OtpNotFoundForSpecialZoneBooking _ -> Just "No OTP found for this special zone booking."
     BookingNotFoundForSpecialZoneOtp otp -> Just $ "No booking found for special zone otp with \"" <> otp <> "\"otp"
     SpecialZoneNotFound -> Just "Special Zone not found."
     PointNotFound -> Just "Point not found."
@@ -1023,7 +1023,7 @@ newtype AgencyDisabled
 instanceExceptionWithParent 'HTTPException ''AgencyDisabled
 
 instance IsBaseError AgencyDisabled where
-  toMessage (AgencyDisabled agencyId) = Just $ "Agency with agencyId: " <> show agencyId <> " is disabled."
+  toMessage (AgencyDisabled _) = Just "Agency is disabled."
 
 instance IsHTTPError AgencyDisabled where
   toErrorCode (AgencyDisabled _) = "AGENCY_DISABLED"
@@ -1185,7 +1185,7 @@ instanceExceptionWithParent 'HTTPException ''CallStatusError
 instance IsBaseError CallStatusError where
   toMessage CallStatusDoesNotExist = Just "No call callback received yet."
   toMessage (CallStatusFieldNotPresent field) = Just $ "Required field " <> field <> " is null for this call."
-  toMessage (CallIDDoesNotExist callId) = Just $ "Call with callId " <> callId <> " does not exist."
+  toMessage (CallIDDoesNotExist _) = Just "Call does not exist."
 
 instance IsHTTPError CallStatusError where
   toErrorCode CallStatusDoesNotExist = "CALL_DOES_NOT_EXIST"
@@ -1350,7 +1350,7 @@ newtype SosError = SosIdDoesNotExist Text
 instanceExceptionWithParent 'HTTPException ''SosError
 
 instance IsBaseError SosError where
-  toMessage (SosIdDoesNotExist sosId) = Just $ "Sos with sosId \"" <> show sosId <> "\" not found. "
+  toMessage (SosIdDoesNotExist _) = Just "SOS not found."
 
 instance IsHTTPError SosError where
   toErrorCode _ = "SOS_ID_DOES_NOT_EXITS"
@@ -1370,10 +1370,10 @@ instanceExceptionWithParent 'HTTPException ''PaymentOrderError
 
 instance IsBaseError PaymentOrderError where
   toMessage = \case
-    PaymentOrderNotFound orderId -> Just $ "PaymentOrder with orderId \"" <> show orderId <> "\"not found. "
-    PaymentOrderDoesNotExist orderId -> Just $ "No payment order matches passed data \"" <> show orderId <> "\" not exist. "
-    PayoutOrderAlreadyExists orderId -> Just $ "Payout order with orderId \"" <> show orderId <> "\" already exists."
-    PayoutOrderDoesNotExist orderId -> Just $ "No payout order matches passed data \"" <> show orderId <> "\" not exist. "
+    PaymentOrderNotFound _ -> Just "Payment order not found."
+    PaymentOrderDoesNotExist _ -> Just "Payment order does not exist."
+    PayoutOrderAlreadyExists _ -> Just "Payout order already exists."
+    PayoutOrderDoesNotExist _ -> Just "Payout order does not exist."
     PayoutOrderNotFound orderId -> Just $ "Payout order with orderId \"" <> show orderId <> "\" not found."
 
 instance IsHTTPError PaymentOrderError where
@@ -1418,8 +1418,8 @@ instanceExceptionWithParent 'HTTPException ''DriverFeeError
 instance IsBaseError DriverFeeError where
   toMessage = \case
     DriverFeeNotFound driverFeeId -> Just $ "DriverFee with id \"" <> show driverFeeId <> "\"not found. "
-    DriverFeeAlreadySettled driverFeeId -> Just $ "DriverFee with id \"" <> show driverFeeId <> "\"is already settled."
-    DriverFeeNotInUse driverFeeId -> Just $ "DriverFee with id \"" <> show driverFeeId <> "\"is either Ongoing or Inactive."
+    DriverFeeAlreadySettled _ -> Just "Driver fee is already settled."
+    DriverFeeNotInUse _ -> Just "Driver fee is either ongoing or inactive."
 
 instance IsHTTPError DriverFeeError where
   toErrorCode = \case
@@ -1442,7 +1442,7 @@ instanceExceptionWithParent 'HTTPException ''TicketError
 
 instance IsBaseError TicketError where
   toMessage = \case
-    TicketDoesNotExist ticketId -> Just $ "Ticket with ticketId \"" <> show ticketId <> "\"not found. "
+    TicketDoesNotExist _ -> Just "Ticket does not exist."
 
 instance IsHTTPError TicketError where
   toErrorCode = \case
@@ -1591,7 +1591,7 @@ data CallFeedbackError
 instanceExceptionWithParent 'HTTPException ''CallFeedbackError
 
 instance IsBaseError CallFeedbackError where
-  toMessage (CallFeedbackOptionsDoesNotExist callFeedbackOptionID) = Just $ "No Call Feedback Options found for " <> callFeedbackOptionID
+  toMessage (CallFeedbackOptionsDoesNotExist _) = Just "No call feedback options found."
 
 instance IsHTTPError CallFeedbackError where
   toErrorCode = \case

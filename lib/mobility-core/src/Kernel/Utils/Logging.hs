@@ -29,6 +29,7 @@ module Kernel.Utils.Logging
     withTransactionIdLogTag',
     withPersonIdLogTag,
     makeLogSomeException,
+    hasLogDetail,
     logPretty,
     HasPrettyLogger,
   )
@@ -87,6 +88,50 @@ withTransactionIdLogTag' :: Log m => Text -> m a -> m a
 withTransactionIdLogTag' txnId =
   withLogTag ("txnId-" <> txnId)
 
+-- | Errors whose client-facing message omits the id. Their constructor and
+-- argument are appended to the log line so they can still be debugged.
+errorCodesWithLogDetail :: [Text]
+errorCodesWithLogDetail =
+  [ "VEHICLE_NOT_FOUND",
+    "VEHICLE_DOES_NOT_EXIST",
+    "PERSON_NOT_FOUND",
+    "PERSON_DOES_NOT_EXIST",
+    "PERSON_CITY_INFORMATION_DOES_NOT_EXIST",
+    "PERSON_MOBILE_NUMBER_IS_NULL",
+    "MERCHANT_DOES_NOT_EXIST",
+    "MERCHANT_OPERATING_CITY_NOT_FOUND",
+    "MERCHANT_OPERATING_CITY_DOES_NOT_EXIST",
+    "SEARCH_REQUEST_NOT_FOUND",
+    "SEARCH_REQUEST_DOES_NOT_EXIST",
+    "QUOTE_NOT_FOUND",
+    "QUOTE_DOES_NOT_EXIST",
+    "QUOTE_EXPIRED",
+    "BOOKING_NOT_FOUND",
+    "BOOKING_DOES_NOT_EXIST",
+    "RIDE_NOT_FOUND",
+    "RIDE_DOES_NOT_EXIST",
+    "DRIVER_NOT_AT_PICKUP_LOCATION",
+    "OTP_NOT_FOUND_FOR_SPECIAL_ZONE_BOOKING",
+    "AGENCY_DISABLED",
+    "CALL_ID_DOES_NOT_EXIST",
+    "SOS_ID_DOES_NOT_EXITS",
+    "PAYMENT_ORDER_NOT_FOUND",
+    "PAYMENT_ORDER_DOES_NOT_EXIST",
+    "PAYOUT_ORDER_ALREADY_EXISTS",
+    "PAYOUT_ORDER_DOES_NOT_EXIST",
+    "DRIVER_FEE_ALREADY_SETTLED",
+    "DRIVER_FEE_NOT_ACTIVE",
+    "TICKET_DOES_NOT_EXIST",
+    "CALL_FEEDBACK_OPTIONS_DOES_NOT_EXIST"
+  ]
+
+-- | True for errors whose log line carries the id (see 'errorCodesWithLogDetail').
+-- Only error-level logs reach production, so 'throwError' logs these at error level.
+hasLogDetail :: SomeException -> Bool
+hasLogDetail someExc
+  | Just (HTTPException err) <- fromException someExc = toErrorCode err `elem` errorCodesWithLogDetail
+  | otherwise = False
+
 makeLogSomeException :: SomeException -> Text
 makeLogSomeException someExc
   | Just (HTTPException err) <- fromException someExc = logHTTPError err
@@ -99,6 +144,7 @@ makeLogSomeException someExc
         <> " "
         <> toErrorCode err
         <> maybe "" (": " <>) (toMessage err)
+        <> if toErrorCode err `elem` errorCodesWithLogDetail then " | " <> show err else ""
 
 renderViaShow :: (Show a) => Text -> a -> Text
 renderViaShow description val = description <> ": " <> show val
