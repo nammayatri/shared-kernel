@@ -46,7 +46,7 @@ createTicket ::
 createTicket config req = do
   auth <- decrypt config.auth
   resp <- KF.createTicketAPI config.url config.version auth (mkCreateTicketReq req)
-  pure IT.CreateTicketResp {ticketId = resp.ticketId, status = kaptureSubStatusToTicketStatus resp.ticket.subStatus, requesterId = Nothing}
+  pure IT.CreateTicketResp {ticketId = resp.ticketId, status = kaptureSubStatusToTicketStatus resp.ticket.subStatus, requesterId = Nothing, ticketDisplayId = Nothing}
 
 mkCreateTicketReq :: IT.CreateTicketReq -> Kapture.CreateTicketReq
 mkCreateTicketReq IT.CreateTicketReq {..} =
