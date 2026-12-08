@@ -48,7 +48,8 @@ createTicket config req = do
     IT.CreateTicketResp
       { ticketId = show resp.ticket.id,
         status = zendeskStatusToTicketStatus (fromMaybe "new" resp.ticket.status),
-        requesterId = fmap show resp.ticket.requesterId
+        requesterId = fmap show resp.ticket.requesterId,
+        ticketDisplayId = Nothing
       }
 
 resolveGroupId :: ZendeskCfg -> Maybe IT.TicketContext -> Maybe Int
