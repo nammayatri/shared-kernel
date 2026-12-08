@@ -512,7 +512,9 @@ buildCreateMetadata IT.CreateTicketReq {..} =
         phoneNo >>= nonEmpty "Customer Phone Number",
         xyneBotLabel >>= nonEmpty "Bot Label",
         (\rating -> ("Customer Rating", T.pack $ show rating)) <$> xyneCustomerRating,
-        xyneAirportType >>= nonEmpty "Airport Type"
+        xyneAirportType >>= nonEmpty "Airport Type",
+        xyneBookingId >>= nonEmpty "Booking ID",
+        (\t -> ("Scheduled At", showTimeIst t)) <$> xyneScheduledAt
       ]
         <> maybe [] rideFields rideDescription
         <> mediaField mediaFiles
