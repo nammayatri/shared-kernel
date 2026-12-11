@@ -29,6 +29,8 @@ module Kernel.External.Verification.Interface
     extractPanImage,
     extractPanImageMulti,
     extractAadhaarImage,
+    extractDLPhoto,
+    isDLPhotoEnabled,
     extractGSTImage,
     extractUdyogAadhaarAsync,
     validateFaceImage,
@@ -545,6 +547,27 @@ extractUdyogAadhaarAsync serviceConfig req = case serviceConfig of
   MorthV2Config _ -> throwError $ InternalError "Not Implemented!"
   InternalOCRConfig _ -> throwError $ InternalError "Not Implemented!"
   InternalImageDetectionConfig _ -> throwError $ InternalError "Not Implemented!"
+
+-- | The driver's photo cropped from a DL image, as a short-lived URL. Only Ekatra provides it (and only
+-- when its config enables returnPhoto); every other provider gives Nothing, as the photo is optional.
+extractDLPhoto ::
+  ( EncFlow m r,
+    CoreMetrics m,
+    HasRequestId r,
+    MonadReader r m
+  ) =>
+  VerificationServiceConfig ->
+  ExtractDLImageReq ->
+  m (Maybe Text)
+extractDLPhoto serviceConfig req = case serviceConfig of
+  EkatraConfig cfg -> Ekatra.extractDLPhoto cfg req
+  _ -> pure Nothing
+
+-- | Whether 'extractDLPhoto' can give a photo with this config.
+isDLPhotoEnabled :: VerificationServiceConfig -> Bool
+isDLPhotoEnabled = \case
+  EkatraConfig cfg -> Ekatra.isDLPhotoEnabled cfg
+  _ -> False
 
 extractAadhaarImage ::
   ( EncFlow m r,
