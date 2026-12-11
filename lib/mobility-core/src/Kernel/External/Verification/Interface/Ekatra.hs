@@ -71,7 +71,7 @@ extractRCImage ::
   ExtractRCImageReq ->
   m ExtractRCImageResp
 extractRCImage cfg req = do
-  value <- runEkatraOcr cfg RCDoc cfg.rcPrompt req.image1
+  value <- extractedPayload <$> runEkatraOcr cfg RCDoc cfg.rcPrompt req.image1
   pure
     ExtractRCImageResp
       { extractedRC =
@@ -100,7 +100,8 @@ extractDLImage ::
   ExtractDLImageReq ->
   m ExtractDLImageResp
 extractDLImage cfg req = do
-  value <- runEkatraOcr cfg DLDoc cfg.dlPrompt req.image1
+  rawResp <- runEkatraOcr cfg DLDoc cfg.dlPrompt req.image1
+  let value = extractedPayload rawResp
   pure
     ExtractDLImageResp
       { extractedDL =
@@ -109,7 +110,8 @@ extractDLImage cfg req = do
               { dlNumber = findField ["dl_number", "license_number", "dlno"] value,
                 nameOnCard = findField ["name", "name_on_card"] value,
                 dateOfBirth = normalizeDate $ findField ["dob", "date_of_birth"] value,
-                errorMessage = Nothing
+                errorMessage = Nothing,
+                photoUrl = photoSignedUrl rawResp
               },
         provider = Just VT.Ekatra
       }
@@ -120,7 +122,7 @@ extractAadhaarImage ::
   ExtractAadhaarImageReq ->
   m ExtractAadhaarImageRes
 extractAadhaarImage cfg req = do
-  value <- runEkatraOcr cfg AadhaarDoc cfg.aadhaarPrompt req.image1
+  value <- extractedPayload <$> runEkatraOcr cfg AadhaarDoc cfg.aadhaarPrompt req.image1
   let extractionOutput =
         Idfy.AadhaarExtractionOutput
           { address = findField ["address"] value,
@@ -197,6 +199,7 @@ runEkatraOcr cfg docType prompt image1 = do
                 (documentTypeToText docType)
                 cfg.language
                 (maskAadhaarEnabled && docType == AadhaarDoc)
+                (fromMaybe False cfg.returnPhoto && docType == DLDoc)
                 filePath
                 fileName
                 "image/jpeg"
@@ -210,7 +213,7 @@ runEkatraOcr cfg docType prompt image1 = do
                 filePath
                 fileName
                 "image/jpeg"
-        pure $ extractedPayload (getEkatraOcrValue resp)
+        pure $ getEkatraOcrValue resp
   runOcr `finallyM` liftIO (removePathForcibly filePath)
   where
     takeFileNameSafe = reverse . takeWhile (/= '/') . reverse
@@ -225,6 +228,16 @@ extractedPayload v@(A.Object o) = case KM.lookup "data" o of
   Just d -> d
   Nothing -> v
 extractedPayload v = v
+
+-- With return_photo=true the extract API adds a top-level
+-- "photo": {"gcs_uri": ..., "signed_url": ...}. The signed URL expires after ~15 minutes.
+photoSignedUrl :: A.Value -> Maybe Text
+photoSignedUrl (A.Object o) = case KM.lookup "photo" o of
+  Just (A.Object photo) -> case KM.lookup "signed_url" photo of
+    Just (A.String url) | not (T.null (T.strip url)) -> Just (T.strip url)
+    _ -> Nothing
+  _ -> Nothing
+photoSignedUrl _ = Nothing
 
 findField :: [Text] -> A.Value -> Maybe Text
 findField wanted = go

@@ -299,7 +299,8 @@ data ExtractedDL = ExtractedDL
   { dlNumber :: Maybe Text,
     nameOnCard :: Maybe Text,
     dateOfBirth :: Maybe Text,
-    errorMessage :: Maybe Text
+    errorMessage :: Maybe Text,
+    photoUrl :: Maybe Text -- short-lived URL of the driver's photo cropped from the DL (Ekatra return_photo)
   }
   deriving stock (Show, Generic)
   deriving anyclass (FromJSON, ToJSON, ToSchema)

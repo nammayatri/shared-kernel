@@ -32,7 +32,8 @@ data EkatraVerificationCfg = EkatraVerificationCfg
     complexLayout :: Maybe Bool,
     maskAadhaar :: Maybe Bool,
     useOcrExtractApi :: Maybe Bool, -- Just True => /v1/ocr/extract, else legacy /v1/ekatra/ocr/map
-    language :: Maybe Text -- only sent to /v1/ocr/extract
+    language :: Maybe Text, -- only sent to /v1/ocr/extract
+    returnPhoto :: Maybe Bool -- Just True => ask /v1/ocr/extract for the photo cropped from the DL
   }
   deriving stock (Show, Generic)
   deriving anyclass (FromJSON, ToJSON)

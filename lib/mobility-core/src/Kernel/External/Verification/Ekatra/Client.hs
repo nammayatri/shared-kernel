@@ -93,11 +93,12 @@ callEkatraOcrExtract ::
   Text -> -- document_type (aadhaar | dl | rc)
   Maybe Text -> -- language
   Bool -> -- mask_aadhaar
+  Bool -> -- return_photo
   FilePath -> -- local file path to the image
   Text -> -- display file name
   Text -> -- mime type
   m Ekatra.EkatraOcrResponse
-callEkatraOcrExtract url apiKey prompt documentType mbLanguage maskAadhaar filePath fileName mimeType = do
+callEkatraOcrExtract url apiKey prompt documentType mbLanguage maskAadhaar returnPhoto filePath fileName mimeType = do
   boundary <- liftIO genBoundary
   let inputs =
         [ Input "prompt" prompt,
@@ -105,6 +106,7 @@ callEkatraOcrExtract url apiKey prompt documentType mbLanguage maskAadhaar fileP
           Input "mask_aadhaar" (boolToForm maskAadhaar)
         ]
           <> maybe [] (\language -> [Input "language" language]) mbLanguage
+          <> [Input "return_photo" "true" | returnPhoto]
       files =
         [ FileData
             "file"
