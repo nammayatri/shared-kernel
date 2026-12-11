@@ -219,11 +219,13 @@ instance {-# OVERLAPPABLE #-} IOLogging.HasLog r => Log (FlowR r) where
       Nothing -> action
       Just profiler -> do
         t0 <- liftIO IOP.nowMs
+        allocBefore <- liftIO $ IOP.allocCounter profiler -- Nothing unless IO_MEMPROFILE_DIR is set
         let record ok = do
+              allocAfter <- liftIO $ IOP.allocCounter profiler
               t1 <- liftIO IOP.nowMs
               tid <- liftIO myThreadId
               liftIO . IOP.recordIOEvent profiler $
-                IOP.IOProfEvent "logical" kind op target t0 t1 (show tid) Nothing ok
+                IOP.IOProfEvent "logical" kind op target t0 t1 (show tid) Nothing ok (IOP.allocBetween allocBefore allocAfter)
         -- a call that throws is recorded as failed (ok = false), then the exception goes on as before
         res <- action `C.onException` record False
         record (isOk res)
@@ -384,7 +386,10 @@ profileFork tag child =
             tid <- liftIO myThreadId
             now <- liftIO IOP.nowMs
             liftIO . IOP.recordIOEvent profiler $
-              IOP.IOProfEvent "meta" "fork" "start" tag now now (show tid) (Just (show parentTid)) True
+              IOP.IOProfEvent "meta" "fork" "start" tag now now (show tid) (Just (show parentTid)) True Nothing
             child
         )
-          `C.finally` liftIO (IOP.forkFinished profiler)
+          -- the fork's allocation line must be recorded before 'forkFinished', which may write the events out; the
+          -- inner 'finally' still runs 'forkFinished' if recording that line fails or is interrupted, so the fork
+          -- count is always released and the profile still gets written
+          `C.finally` liftIO (IOP.recordForkEnd profiler tag `C.finally` IOP.forkFinished profiler)

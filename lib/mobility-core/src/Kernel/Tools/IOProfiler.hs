@@ -5,7 +5,9 @@
 -- When the environment variable @IO_PROFILE_DIR@ is set, every request gets an
 -- 'IOProfiler' that collects one JSON line per recorded event and writes them
 -- all to @<dir>/<requestId>.jsonl@ at the end (see below), so the request never
--- waits on the disk. Events come from two places:
+-- waits on the disk. Setting @IO_MEMPROFILE_DIR@ instead gives the same file plus
+-- the bytes the Haskell code allocated in every step (see 'newIOProfilerFromEnv').
+-- Both are off when unset. Events come from two places:
 --
 --   * shared-kernel's own hooks (Redis, DB, HTTP, Kafka, in-mem cache, timed
 --     steps, forks), recorded through 'Kernel.Types.Logging.withIOProfile';
@@ -20,17 +22,20 @@
 module Kernel.Tools.IOProfiler
   ( IOProfiler,
     IOProfEvent (..),
-    newIOProfiler,
+    newIOProfilerFromEnv,
     profilerSink,
     recordIOEvent,
     nowMs,
+    allocCounter,
+    allocBetween,
     forkStarted,
     forkFinished,
+    recordForkEnd,
     markResponded,
   )
 where
 
-import Control.Concurrent (forkIO)
+import Control.Concurrent (forkIO, myThreadId)
 import qualified Data.Aeson as A
 import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.Char (isAlphaNum)
@@ -41,9 +46,12 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import qualified Data.UUID as UUID
 import qualified Data.UUID.V4 as UUID
 import qualified EulerHS.Extra.IOProfile as EIOP
+import GHC.Conc (getAllocationCounter)
 import Kernel.Prelude
 import System.Directory (createDirectoryIfMissing)
+import System.Environment (lookupEnv)
 import qualified System.IO as IO
+import System.IO.Unsafe (unsafePerformIO)
 
 data ProfState = ProfState
   { psActiveForks :: !Int,
@@ -61,8 +69,15 @@ data IOProfiler = IOProfiler
     -- | "layer/kind" -> (call count, summed ms)
     ipTotals :: IR.IORef (M.Map Text (Int, Double)),
     ipState :: IR.IORef ProfState,
-    ipLogSummary :: Text -> IO ()
+    ipLogSummary :: Text -> IO (),
+    -- | Allocation counter of the creating thread at creation. 'Just' only for profiles asked for with
+    -- @IO_MEMPROFILE_DIR@; when 'Nothing' no allocation counter is ever read.
+    ipAllocStart :: Maybe Int64
   }
+
+-- | What a profile records: IO calls and times only (@IO_PROFILE_DIR@), or also the bytes allocated
+-- (@IO_MEMPROFILE_DIR@).
+data ProfileMode = IOOnly | IOAndMemory
 
 data IOProfEvent = IOProfEvent
   { layer :: Text,
@@ -73,7 +88,9 @@ data IOProfEvent = IOProfEvent
     endMs :: Double,
     thread :: Text,
     parentThread :: Maybe Text,
-    ok :: Bool
+    ok :: Bool,
+    -- | Bytes the thread allocated while the event ran. 'Nothing' = not measured.
+    allocBytes :: Maybe Int64
   }
 
 instance A.ToJSON IOProfEvent where
@@ -90,16 +107,52 @@ instance A.ToJSON IOProfEvent where
         "ok" A..= e.ok
       ]
         <> maybe [] (\p -> ["parent" A..= p]) e.parentThread
+        <> maybe [] (\b -> ["alloc" A..= b]) e.allocBytes
 
 -- | Wall-clock milliseconds, the same clock euler-hs uses for its events.
 nowMs :: IO Double
 nowMs = (\t -> realToFrac t * 1000) <$> getPOSIXTime
 
+-- | What the environment asks for: the directory and the 'ProfileMode'.
+-- @IO_MEMPROFILE_DIR@ wins when both variables are set. A variable set to the empty string counts as
+-- unset, so an empty @IO_MEMPROFILE_DIR@ neither overrides @IO_PROFILE_DIR@ nor points the files at @/@.
+-- The environment is read once, on first use, so a request with both variables unset costs one
+-- pattern match and nothing else.
+{-# NOINLINE profileSwitch #-}
+profileSwitch :: Maybe (FilePath, ProfileMode)
+profileSwitch = unsafePerformIO $ do
+  memDir <- lookupEnv "IO_MEMPROFILE_DIR"
+  ioDir <- lookupEnv "IO_PROFILE_DIR"
+  pure $ case (memDir, ioDir) of
+    (Just dir@(_ : _), _) -> Just (dir, IOAndMemory)
+    (_, Just dir@(_ : _)) -> Just (dir, IOOnly)
+    _ -> Nothing
+
+-- | The profiler the environment asks for, for one request/job: 'Nothing' when neither
+-- @IO_PROFILE_DIR@ (IO calls and times) nor @IO_MEMPROFILE_DIR@ (the same plus bytes allocated per
+-- step, per fork and per request) is set, or when the file cannot be set up (see 'newIOProfiler').
+newIOProfilerFromEnv :: Text -> Text -> (Text -> IO ()) -> IO (Maybe IOProfiler)
+newIOProfilerFromEnv reqId reqUrl logSummary = case profileSwitch of
+  Nothing -> pure Nothing
+  Just (dir, mode) -> newIOProfiler mode dir reqId reqUrl logSummary
+
+-- | Reads the current thread's allocation counter, or 'Nothing' when this profiler does not measure
+-- memory (the usual case: no counter is touched). The counter starts at 0 for a new thread and goes
+-- DOWN by every byte the thread allocates, so bytes allocated = reading before - reading after.
+allocCounter :: IOProfiler -> IO (Maybe Int64)
+allocCounter p = case p.ipAllocStart of
+  Just _ -> Just <$> getAllocationCounter
+  Nothing -> pure Nothing
+
+-- | Bytes allocated between two 'allocCounter' readings taken on the same thread.
+allocBetween :: Maybe Int64 -> Maybe Int64 -> Maybe Int64
+allocBetween before after = (-) <$> before <*> after
+
 -- | Creates the profiler for one request/job, or 'Nothing' if its file cannot be set up (unwritable
 -- directory, ...): profiling must never stop the request it observes, so the caller just carries on
 -- without one. Any handle opened before a failure is closed again.
-newIOProfiler :: FilePath -> Text -> Text -> (Text -> IO ()) -> IO (Maybe IOProfiler)
-newIOProfiler dir reqId reqUrl logSummary = (Just <$> acquire) `catchAny` \_ -> pure Nothing
+newIOProfiler :: ProfileMode -> FilePath -> Text -> Text -> (Text -> IO ()) -> IO (Maybe IOProfiler)
+newIOProfiler mode dir reqId reqUrl logSummary = (Just <$> acquire) `catchAny` \_ -> pure Nothing
   where
     acquire = do
       createDirectoryIfMissing True dir
@@ -118,6 +171,9 @@ newIOProfiler dir reqId reqUrl logSummary = (Just <$> acquire) `catchAny` \_ -> 
       eventsRef <- IR.newIORef (Just [])
       totalsRef <- IR.newIORef M.empty
       stateRef <- IR.newIORef (ProfState 0 False False)
+      allocStart <- case mode of
+        IOAndMemory -> Just <$> getAllocationCounter
+        IOOnly -> pure Nothing
       pure
         IOProfiler
           { ipRequestId = reqId,
@@ -126,7 +182,8 @@ newIOProfiler dir reqId reqUrl logSummary = (Just <$> acquire) `catchAny` \_ -> 
             ipEvents = eventsRef,
             ipTotals = totalsRef,
             ipState = stateRef,
-            ipLogSummary = logSummary
+            ipLogSummary = logSummary,
+            ipAllocStart = allocStart
           }
 
 -- | Keeps the event in memory (no disk access on the request path) and adds it to the totals.
@@ -155,6 +212,7 @@ profilerSink p = EIOP.IOProfileSink $ \e ->
       e.ioThread
       Nothing
       e.ioOk
+      Nothing
 
 forkStarted :: IOProfiler -> IO ()
 forkStarted p = IR.atomicModifyIORef' p.ipState $ \s -> (s {psActiveForks = s.psActiveForks + 1}, ())
@@ -164,18 +222,38 @@ forkFinished p = do
   IR.atomicModifyIORef' p.ipState $ \s -> (s {psActiveForks = s.psActiveForks - 1}, ())
   finishIfDone p
 
+-- | Call as the last thing a forked thread does, on that thread and BEFORE 'forkFinished' (which may
+-- write the events out, after which later lines are dropped). Records the bytes the whole thread
+-- allocated: its counter started at 0, so minus the counter is the total. Does nothing unless this
+-- profiler measures memory.
+recordForkEnd :: IOProfiler -> Text -> IO ()
+recordForkEnd p tag = recordAllocLine p "fork-end" tag (\_ counter -> negate counter)
+
 -- | How long to wait, after the response, for forks that are still running. A fork that never ends
 -- (a long-lived loop) would otherwise keep the file open and the summary unlogged for ever.
 forkWaitMicros :: Int
 forkWaitMicros = 30 * 1000 * 1000
 
+-- | Call on the thread that created the profiler, once the response is out. When measuring memory it
+-- first records the bytes that thread allocated since the profiler was made; that line must come
+-- before 'finishIfDone', which can write the events out.
 markResponded :: IOProfiler -> IO ()
 markResponded p = do
+  recordAllocLine p "request-end" "" (-)
   IR.atomicModifyIORef' p.ipState $ \s -> (s {psResponded = True}, ())
   finishIfDone p
   -- Forks still running: finish anyway after 'forkWaitMicros'. Does nothing if they finish first.
   forksLeft <- psActiveForks <$> IR.readIORef p.ipState
   when (forksLeft > 0) . void . forkIO $ (threadDelay forkWaitMicros >> finishAfterWait p) `catchAny` \_ -> pure ()
+
+-- | Records one @meta/alloc/<op>@ line on the current thread, its bytes computed from 'ipAllocStart'
+-- and the thread's allocation counter read now. Does nothing unless this profiler measures memory.
+recordAllocLine :: IOProfiler -> Text -> Text -> (Int64 -> Int64 -> Int64) -> IO ()
+recordAllocLine p op target bytes = whenJust p.ipAllocStart $ \allocStart -> do
+  counter <- getAllocationCounter
+  tid <- myThreadId
+  now <- nowMs
+  recordIOEvent p $ IOProfEvent "meta" "alloc" op target now now (show tid) Nothing True (Just (bytes allocStart counter))
 
 -- | Writes the events and logs the summary exactly once, when the response has
 -- been sent and no forked thread is still running.
@@ -199,7 +277,7 @@ finishAfterWait p = do
   whenJust mbForksLeft $ \forksLeft -> do
     now <- nowMs
     recordIOEvent p $
-      IOProfEvent "meta" "timeout" "close" (show forksLeft <> " forks still running") now now "" Nothing False
+      IOProfEvent "meta" "timeout" "close" (show forksLeft <> " forks still running") now now "" Nothing False Nothing
     writeEventsAndSummary p
 
 -- | Writes every event kept in memory, then one @meta/write@ line with the time that write took (not
@@ -216,7 +294,7 @@ writeEventsAndSummary p = do
         IO.hSetEncoding h IO.utf8
         mapM_ (BL.hPutStrLn h . A.encode) events
         t1 <- nowMs
-        BL.hPutStrLn h . A.encode $ IOProfEvent "meta" "write" "events" (show (length events) <> " events") t0 t1 "" Nothing True
+        BL.hPutStrLn h . A.encode $ IOProfEvent "meta" "write" "events" (show (length events) <> " events") t0 t1 "" Nothing True Nothing
         pure (Just (t1 - t0))
       )
       `catchAny` \_ -> pure Nothing
