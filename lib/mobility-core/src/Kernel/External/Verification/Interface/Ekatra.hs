@@ -17,6 +17,8 @@ module Kernel.External.Verification.Interface.Ekatra
   ( extractRCImage,
     extractDLImage,
     extractAadhaarImage,
+    extractDLPhoto,
+    isDLPhotoEnabled,
     validateImage,
   )
 where
@@ -71,7 +73,7 @@ extractRCImage ::
   ExtractRCImageReq ->
   m ExtractRCImageResp
 extractRCImage cfg req = do
-  value <- runEkatraOcr cfg RCDoc cfg.rcPrompt req.image1
+  value <- extractedPayload <$> runEkatraOcr cfg RCDoc False cfg.rcPrompt req.image1
   pure
     ExtractRCImageResp
       { extractedRC =
@@ -100,7 +102,7 @@ extractDLImage ::
   ExtractDLImageReq ->
   m ExtractDLImageResp
 extractDLImage cfg req = do
-  value <- runEkatraOcr cfg DLDoc cfg.dlPrompt req.image1
+  value <- extractedPayload <$> runEkatraOcr cfg DLDoc False cfg.dlPrompt req.image1
   pure
     ExtractDLImageResp
       { extractedDL =
@@ -114,13 +116,28 @@ extractDLImage cfg req = do
         provider = Just VT.Ekatra
       }
 
+-- | Call the extract API again with return_photo=true to get the driver's photo cropped from
+-- the DL, as a signed URL that expires after ~15 minutes. Nothing when the config does not enable
+-- it (returnPhoto, which needs useOcrExtractApi) or when the response carries no photo.
+extractDLPhoto ::
+  EkatraFlow m r =>
+  EkatraVerificationCfg ->
+  ExtractDLImageReq ->
+  m (Maybe Text)
+extractDLPhoto cfg req
+  | isDLPhotoEnabled cfg = photoSignedUrl <$> runEkatraOcr cfg DLDoc True cfg.dlPrompt req.image1
+  | otherwise = pure Nothing
+
+isDLPhotoEnabled :: EkatraVerificationCfg -> Bool
+isDLPhotoEnabled cfg = fromMaybe False cfg.returnPhoto && fromMaybe False cfg.useOcrExtractApi
+
 extractAadhaarImage ::
   EkatraFlow m r =>
   EkatraVerificationCfg ->
   ExtractAadhaarImageReq ->
   m ExtractAadhaarImageRes
 extractAadhaarImage cfg req = do
-  value <- runEkatraOcr cfg AadhaarDoc cfg.aadhaarPrompt req.image1
+  value <- extractedPayload <$> runEkatraOcr cfg AadhaarDoc False cfg.aadhaarPrompt req.image1
   let extractionOutput =
         Idfy.AadhaarExtractionOutput
           { address = findField ["address"] value,
@@ -174,10 +191,11 @@ runEkatraOcr ::
   EkatraFlow m r =>
   EkatraVerificationCfg ->
   EkatraDocType ->
+  Bool -> -- return_photo (extract API only)
   Text ->
   Text ->
   m A.Value
-runEkatraOcr cfg docType prompt image1 = do
+runEkatraOcr cfg docType returnPhoto prompt image1 = do
   apiKey <- decrypt cfg.apiKey
   let imageBytes = Base64.decodeLenient (TE.encodeUtf8 image1)
   tmpDir <- liftIO getTemporaryDirectory
@@ -197,6 +215,7 @@ runEkatraOcr cfg docType prompt image1 = do
                 (documentTypeToText docType)
                 cfg.language
                 (maskAadhaarEnabled && docType == AadhaarDoc)
+                returnPhoto
                 filePath
                 fileName
                 "image/jpeg"
@@ -210,7 +229,7 @@ runEkatraOcr cfg docType prompt image1 = do
                 filePath
                 fileName
                 "image/jpeg"
-        pure $ extractedPayload (getEkatraOcrValue resp)
+        pure $ getEkatraOcrValue resp
   runOcr `finallyM` liftIO (removePathForcibly filePath)
   where
     takeFileNameSafe = reverse . takeWhile (/= '/') . reverse
@@ -225,6 +244,16 @@ extractedPayload v@(A.Object o) = case KM.lookup "data" o of
   Just d -> d
   Nothing -> v
 extractedPayload v = v
+
+-- With return_photo=true the extract API adds a top-level
+-- "photo": {"gcs_uri": ..., "signed_url": ...}. The signed URL expires after ~15 minutes.
+photoSignedUrl :: A.Value -> Maybe Text
+photoSignedUrl (A.Object o) = case KM.lookup "photo" o of
+  Just (A.Object photo) -> case KM.lookup "signed_url" photo of
+    Just (A.String url) | not (T.null (T.strip url)) -> Just (T.strip url)
+    _ -> Nothing
+  _ -> Nothing
+photoSignedUrl _ = Nothing
 
 findField :: [Text] -> A.Value -> Maybe Text
 findField wanted = go
