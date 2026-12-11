@@ -224,6 +224,9 @@ data FCMNotificationType
   | DEMAND_HOTSPOT_NUDGE
   | EARLY_RIDE_END_SAFETY_CHECK
   | BUS_REMINDER
+  | -- | The backend has set the driver online (bulk go-online); the app starts location updates
+    -- without calling setActivity again.
+    DRIVER_SET_ONLINE
   deriving (Show, Eq, Read, Ord, Generic, ToJSON, FromJSON, ToJSONKey, FromJSONKey)
   deriving (PrettyShow) via Showable FCMNotificationType
 
