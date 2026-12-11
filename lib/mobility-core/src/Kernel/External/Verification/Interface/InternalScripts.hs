@@ -123,7 +123,8 @@ emptyExtractedDL =
     { dlNumber = Nothing,
       nameOnCard = Nothing,
       dateOfBirth = Nothing,
-      errorMessage = Nothing
+      errorMessage = Nothing,
+      photoUrl = Nothing
     }
 
 detectImage :: (CoreMetrics m, MonadFlow m, HasRequestId r, MonadReader r m) => InternalImageDetectionCfg -> OCRRequest -> m FaceDetectionSummary

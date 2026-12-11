@@ -427,7 +427,8 @@ extractDLImage cfg req = do
               { dlNumber = result.extraction_output.id_number,
                 nameOnCard = result.extraction_output.name_on_card,
                 dateOfBirth = result.extraction_output.date_of_birth,
-                errorMessage = Nothing
+                errorMessage = Nothing,
+                photoUrl = Nothing
               },
         provider = Just VT.Idfy
       }
