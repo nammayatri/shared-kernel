@@ -27,7 +27,7 @@ import Data.String.Conversions (cs)
 import qualified Data.Text as T
 import Kernel.Prelude
 import Kernel.Storage.Hedis.Config (HedisFlow)
-import Kernel.Storage.Hedis.Queries (ExpirationTime, del, hDel, hSetExp, safeHGet)
+import Kernel.Storage.Hedis.Queries (ExpirationTime, del, hDel, hSetExpIfNoTtl, safeHGet)
 import Text.Hex (encodeHex)
 
 -- | The Redis bucket is just the prefix; the cached type is no longer part of
@@ -64,7 +64,7 @@ withRedisCache hashPrefix fieldFrags ttlInSeconds fn =
           Just res -> pure res
           Nothing -> do
             res <- fn
-            hSetExp hashKey field res ttlInSeconds
+            hSetExpIfNoTtl hashKey field res ttlInSeconds
             pure res
     else fn
 

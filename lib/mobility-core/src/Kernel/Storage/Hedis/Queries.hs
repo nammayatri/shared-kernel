@@ -920,6 +920,39 @@ hSetExp key field value expirationTime = withLogTag "Redis" $ do
           Hedis.expire prefKey (toInteger expirationTime)
   whenLeft clusterRes (\err -> withLogTag "CLUSTER" $ logTagInfo "FAILED_TO_HSETEXP" $ show err)
 
+-- | HSET a field, then give the hash a TTL only when it does not already have
+-- one. Unlike 'hSetExp', a later write does not push the expiry out.
+-- HSET and the conditional EXPIRE run as one Lua script: as two round trips
+-- the key would be left with no expiry at all if the pod died in between.
+hSetExpIfNoTtl :: (ToJSON a, HedisFlow m env, TryException m) => Text -> Text -> a -> ExpirationTime -> m ()
+hSetExpIfNoTtl key field value expirationTime = withLogTag "Redis" $ do
+  prefKey <- buildKey key
+  let args =
+        [ cs field,
+          BSL.toStrict $ Ae.encode value,
+          cs (show (toInteger expirationTime) :: String)
+        ]
+  migrating <- asks (.hedisMigrationStage)
+  when migrating $ do
+    standaloneRes <-
+      withTimeRedis "RedisStandalone" "hSetExpIfNoTtl" $ do
+        withTryCatch "hSetExpIfNoTtl" $ do
+          void . runHedis' $ (Hedis.eval script [prefKey] args :: Redis (Either Reply Reply))
+    whenLeft standaloneRes (\err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_HSETEXPIFNOTTL" $ show err)
+  clusterRes <-
+    withTimeRedis "RedisCluster" "hSetExpIfNoTtl" $ do
+      withTryCatch "hSetExpIfNoTtl" $ do
+        void . runHedis $ (Hedis.eval script [prefKey] args :: Redis (Either Reply Reply))
+  whenLeft clusterRes (\err -> withLogTag "CLUSTER" $ logTagInfo "FAILED_TO_HSETEXPIFNOTTL" $ show err)
+  where
+    script :: BS.ByteString
+    script =
+      "redis.call('HSET', KEYS[1], ARGV[1], ARGV[2]) "
+        <> "if redis.call('TTL', KEYS[1]) < 0 then "
+        <> "redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3])) "
+        <> "end "
+        <> "return 'OK'"
+
 safeHGet :: (FromJSON a, HedisFlow m env, TryException m) => Text -> Text -> m (Maybe a)
 safeHGet key field =
   withTimeRedis "RedisCluster" "safeHGet" $ do
