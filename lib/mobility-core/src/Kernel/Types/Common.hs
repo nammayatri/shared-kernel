@@ -103,6 +103,12 @@ defaultTableData =
       tablesForCriticalStream = Nothing
     }
 
+data KvCloudConfig = KvCloudConfig
+  { kvCloudFallbackClouds :: Maybe [Text],
+    kvMultiCloudReadClouds :: Maybe [Text]
+  }
+  deriving (Generic, Show, ToJSON, FromJSON)
+
 data KafkaProperties = KafkaProperties
   { propName :: Text,
     propValue :: Text

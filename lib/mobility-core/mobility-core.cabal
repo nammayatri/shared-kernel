@@ -632,6 +632,7 @@ library
       Kernel.Types.GuidLike
       Kernel.Types.HideSecrets
       Kernel.Types.Id
+      Kernel.Types.InMemEnv
       Kernel.Types.Logging
       Kernel.Types.MerchantOperatingCity
       Kernel.Types.MonadGuid

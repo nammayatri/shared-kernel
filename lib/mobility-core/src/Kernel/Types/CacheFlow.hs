@@ -11,14 +11,17 @@
 
   General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
 -}
-module Kernel.Types.CacheFlow where
+module Kernel.Types.CacheFlow
+  ( module Kernel.Types.CacheFlow,
+    module Kernel.Types.InMemEnv,
+  )
+where
 
-import EulerHS.Prelude
 import Kernel.Prelude
 import Kernel.Storage.Hedis (HedisFlow)
 import Kernel.Types.Common
+import Kernel.Types.InMemEnv
 import Kernel.Utils.Dhall
-import qualified Network.HTTP.Client as HTTP
 
 newtype CacheConfig = CacheConfig
   { configsExpTime :: Seconds
@@ -26,49 +29,6 @@ newtype CacheConfig = CacheConfig
   deriving (Generic, FromDhall)
 
 type HasCacheConfig r = HasField "cacheConfig" r CacheConfig
-
-type Bytes = Integer
-
--- | A cached value together with the dictionaries needed to read it back
--- ('Typeable', for a checked 'Data.Typeable.cast') and to render it for the
--- management inspection endpoint ('ToJSON', encoded on demand).
---
--- Do not store an encoded copy (e.g. a 'ByteString' of the JSON) next to the
--- value: once anything forces it, every entry keeps its full JSON alive for
--- the whole TTL, roughly doubling the cache's share of the live heap that
--- every major GC has to copy.
-data InMemValue where
-  InMemValue :: (Typeable a, ToJSON a) => a -> InMemValue
-
-data InMemKeyInfo = InMemKeyInfo
-  { lastUsed :: UTCTime,
-    cachedValue :: InMemValue,
-    -- | Size of the value's JSON encoding, measured once when it was cached
-    -- (the encoding itself is not kept).
-    cacheDataSize :: Bytes,
-    createdAt :: UTCTime,
-    ttlInSeconds :: Seconds
-  }
-
-data InMemCacheInfo = InMemCacheInfo
-  { cache :: HashMap Text InMemKeyInfo,
-    cacheSize :: Bytes,
-    createdAt :: UTCTime
-  }
-
-data InMemSidecarEnv = InMemSidecarEnv
-  { sidecarBaseUrl :: BaseUrl,
-    sidecarManager :: HTTP.Manager
-  }
-
-data InMemEnv = InMemEnv
-  { enableInMem :: Bool,
-    maxInMemSize :: Bytes,
-    inMemHashMap :: IORef InMemCacheInfo,
-    inMemSidecarEnv :: Maybe InMemSidecarEnv,
-    inMemManagementToken :: Maybe Text,
-    inMemServiceName :: Maybe Text
-  }
 
 data InMemConfig = InMemConfig
   { enableInMem :: Bool,
@@ -81,8 +41,6 @@ data ForceCleanupExpiryValue = ForceCleanupExpiryValue
     forceCleanupKeyPrefix :: Maybe Text
   }
   deriving (Generic, FromJSON, ToJSON)
-
-type HasInMemEnv r = HasField "inMemEnv" r InMemEnv
 
 type HasInMemConfig r = HasField "inMemConfig" r InMemConfig
 

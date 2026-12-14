@@ -54,8 +54,10 @@ import Data.Default.Class
 import qualified Data.HashMap.Strict as HM
 import qualified Data.Serialize as Serialize
 import Database.Beam hiding (timestamp)
+import qualified Database.Beam as B
 import Database.Beam.MySQL ()
 import Database.Beam.Postgres
+import qualified Database.Beam.Schema.Tables as B (setEntitySchema)
 import EulerHS.Extra.Monitoring.Types (LenientDecodeEnabled (..), UseMasterRedis (..))
 import EulerHS.JsonbFallback (GFieldNames)
 import qualified EulerHS.KVConnector.Flow as KV
@@ -68,13 +70,16 @@ import Kernel.Beam.Lib.Utils
 import Kernel.Beam.Types hiding (Tables)
 import qualified Kernel.Beam.Types as KBT
 import Kernel.Prelude
+import qualified Kernel.Storage.Beam.SystemConfigs as BeamSC
+import qualified Kernel.Storage.InMem as IM
 import qualified Kernel.Tools.ARTUtils as A
 import Kernel.Types.CacheFlow (CacheFlow)
-import Kernel.Types.CloudTag (cloudFallbackEnabled, kvMultiCloudReadEnabled)
+import Kernel.Types.CloudTag (kvCloudFallbackEnabledFor, kvMultiCloudReadEnabledFor)
 import Kernel.Types.Common
 import Kernel.Types.Error
 import Kernel.Utils.Error.Throwing (throwError)
 import Kernel.Utils.Logging (logDebug, logError)
+import Kernel.Utils.Text (decodeFromText')
 import Sequelize
 
 -- classes for converting from beam types to ttypes and vice versa
@@ -119,8 +124,8 @@ meshConfig =
       meshDBName = "postgres",
       ecRedisDBStream = "driver-db-sync-stream",
       kvRedisClouds = [],
-      kvRedisCloudFallback = cloudFallbackEnabled,
-      multiCloudReadEnabled = kvMultiCloudReadEnabled,
+      kvRedisCloudFallback = False,
+      multiCloudReadEnabled = False,
       redisTtl = 18000,
       kvHardKilled = True,
       cerealEnabled = False,
@@ -193,7 +198,7 @@ runInMasterDbAndRedis m = do
 
 -- | Run a findAll query with multi-cloud Redis enabled.
 -- When enabled, findAll queries read from every configured cloud's Redis.
--- It is also enabled globally when KV_MULTI_CLOUD_READ_ENABLED is set.
+-- It is also enabled globally when multi-cloud read is on for this cloud.
 -- Note: This only affects findAll KV helpers (see 'withUpdatedMeshConfigForFindAll').
 -- Other operations (findOne, update, delete, create) are not affected.
 runInMultiCloud :: (L.MonadFlow m, Log m) => m a -> m a
@@ -216,59 +221,105 @@ getRedisStreamName modelName schema tables'
       | otherwise = "rider-db-sync-stream" -- lets change when we enable for dashboards
     isCriticalTable = modelName `elem` fromMaybe [] tables'.tablesForCriticalStream
 
+data KvSystemConfigsDb f = KvSystemConfigsDb
+  { kvSystemConfigs :: f (B.TableEntity BeamSC.SystemConfigsT)
+  }
+  deriving (Generic, B.Database be)
+
+kvSystemConfigsDb :: Text -> B.DatabaseSettings Postgres KvSystemConfigsDb
+kvSystemConfigsDb schema =
+  B.defaultDbSettings
+    `B.withDbModification` B.dbModification
+      { kvSystemConfigs =
+          B.setEntitySchema (Just schema)
+            <> B.setEntityName "system_configs"
+            <> B.modifyTableFields B.tableModification {BeamSC.id = B.fieldNamed "id", BeamSC.configValue = B.fieldNamed "config_value"}
+      }
+
+-- | Which clouds have KV cloud fallback and multi-cloud read on, read from the
+-- querying table's own schema and held only in the in-memory cache.
+getKvCloudConfig :: (EsqDBFlow m r, HasCallStack) => Text -> m KvCloudConfig
+getKvCloudConfig schema = do
+  isDashboard <- inDashboardDb
+  IM.withInMemCache ["kv_cloud_configs", schema, show isDashboard] 3600 $ do
+    let allOff = KvCloudConfig Nothing Nothing
+    result <-
+      withTryCatch "getKvCloudConfig" $ do
+        conn <- getMasterBeamConfig
+        either (L.throwException . InternalError . show) pure
+          =<< L.runDB
+            conn
+            ( L.findRow . B.select $ do
+                row <- B.all_ (kvSystemConfigs (kvSystemConfigsDb schema))
+                B.guard_ (BeamSC.id row B.==. B.val_ "kv_cloud_configs")
+                pure (BeamSC.configValue row)
+            )
+    case result of
+      Left err -> do
+        logError $ "Could not read system config kv_cloud_configs: " <> show err
+        pure allOff
+      Right Nothing -> pure allOff
+      Right (Just raw) -> case decodeFromText' @KvCloudConfig (Just raw) of
+        Just cloudConfig -> pure cloudConfig
+        Nothing -> do
+          logError "Invalid system config kv_cloud_configs"
+          pure allOff
+
 -- | Resolve schema, enforce 'allowedSchema', then merge KV/Redis settings from @tables'@.
 -- Schema check lives only here — callers pass an already-loaded 'Tables' so it is fetched once.
-setMeshConfigWithTables :: (L.MonadFlow m, HasCallStack) => Text -> Maybe Text -> MeshConfig -> Tables -> m MeshConfig
+setMeshConfigWithTables :: (EsqDBFlow m r, HasCallStack) => Text -> Maybe Text -> MeshConfig -> Tables -> m MeshConfig
 setMeshConfigWithTables modelName mSchema meshConfig' tables' = do
   schema <- maybe (L.throwException $ InternalError "Schema not found in setMeshConfig") pure mSchema
-  pure $
-    if schema `notElem` allowedSchema
-      then meshConfig'
-      else
-        let redisStream = getRedisStreamName modelName schema tables'
-         in if modelName `elem` tables'.disableForKV || allTablesDisabled tables' == Just True
-              then meshConfig' {ecRedisDBStream = redisStream}
-              else
-                let redisTtl' = HM.lookupDefault meshConfig'.redisTtl modelName tables'.kvTablesTtl
-                    tableShardModRange' = HM.lookupDefault (0, tables'.defaultShardMod) modelName tables'.tableShardModRange
-                    redisKeyPrefix' = HM.lookupDefault meshConfig'.redisKeyPrefix modelName tables'.tableRedisKeyPrefix
-                    recacheEnabled = modelName `elem` fromMaybe [] tables'.tablesForRecacheFind
-                    exactPagingEnabled' = modelName `elem` fromMaybe [] tables'.tablesForExactPaging
-                 in meshConfig'
-                      { meshEnabled = True,
-                        kvHardKilled = False,
-                        ecRedisDBStream = redisStream,
-                        redisTtl = redisTtl',
-                        tableShardModRange = tableShardModRange',
-                        redisKeyPrefix = redisKeyPrefix',
-                        multiCloudReadEnabled = kvMultiCloudReadEnabled,
-                        recacheFindEnabled = recacheEnabled,
-                        exactPagingEnabled = exactPagingEnabled'
-                      }
+  if schema `notElem` allowedSchema
+    then pure meshConfig'
+    else
+      let redisStream = getRedisStreamName modelName schema tables'
+       in if modelName `elem` tables'.disableForKV || allTablesDisabled tables' == Just True
+            then pure meshConfig' {ecRedisDBStream = redisStream}
+            else do
+              cloudConfig <- getKvCloudConfig schema
+              let redisTtl' = HM.lookupDefault meshConfig'.redisTtl modelName tables'.kvTablesTtl
+                  tableShardModRange' = HM.lookupDefault (0, tables'.defaultShardMod) modelName tables'.tableShardModRange
+                  redisKeyPrefix' = HM.lookupDefault meshConfig'.redisKeyPrefix modelName tables'.tableRedisKeyPrefix
+                  recacheEnabled = modelName `elem` fromMaybe [] tables'.tablesForRecacheFind
+                  exactPagingEnabled' = modelName `elem` fromMaybe [] tables'.tablesForExactPaging
+              pure
+                meshConfig'
+                  { meshEnabled = True,
+                    kvHardKilled = False,
+                    ecRedisDBStream = redisStream,
+                    redisTtl = redisTtl',
+                    tableShardModRange = tableShardModRange',
+                    redisKeyPrefix = redisKeyPrefix',
+                    kvRedisCloudFallback = kvCloudFallbackEnabledFor cloudConfig.kvCloudFallbackClouds,
+                    multiCloudReadEnabled = kvMultiCloudReadEnabledFor cloudConfig.kvMultiCloudReadClouds,
+                    recacheFindEnabled = recacheEnabled,
+                    exactPagingEnabled = exactPagingEnabled'
+                  }
 
 getTablesOption :: (L.MonadFlow m, HasCallStack) => m Tables
 getTablesOption =
   L.getOption KBT.Tables >>= maybe (L.throwException $ InternalError "Tables not found in setMeshConfig") pure
 
-setMeshConfig :: (L.MonadFlow m, HasCallStack) => Text -> Maybe Text -> MeshConfig -> m MeshConfig
+setMeshConfig :: (EsqDBFlow m r, HasCallStack) => Text -> Maybe Text -> MeshConfig -> m MeshConfig
 setMeshConfig modelName mSchema meshConfig' = do
   tables' <- getTablesOption
   setMeshConfigWithTables modelName mSchema meshConfig' tables' >>= withKvRedisClouds
 
-withUpdatedMeshConfig :: forall table m a. (L.MonadFlow m, HasCallStack, ModelMeta table) => Proxy table -> (MeshConfig -> m a) -> m a
+withUpdatedMeshConfig :: forall table m r a. (EsqDBFlow m r, HasCallStack, ModelMeta table) => Proxy table -> (MeshConfig -> m a) -> m a
 withUpdatedMeshConfig _ mkAction = do
   updatedMeshConfig <- setMeshConfig (modelTableName @table) (modelSchemaName @table) meshConfig
   mkAction updatedMeshConfig
 
 -- | Get mesh config for findAll queries with multi-cloud support.
--- Sets multiCloudReadEnabled when KV_MULTI_CLOUD_READ_ENABLED is set or
+-- Sets multiCloudReadEnabled when multi-cloud read is on for this cloud or
 -- runInMultiCloud is active; otherwise forces it off for findAll.
-setMeshConfigForFindAll :: (L.MonadFlow m, HasCallStack) => Text -> Maybe Text -> MeshConfig -> m MeshConfig
+setMeshConfigForFindAll :: (EsqDBFlow m r, HasCallStack) => Text -> Maybe Text -> MeshConfig -> m MeshConfig
 setMeshConfigForFindAll modelName mSchema meshConfig' = do
   tables' <- getTablesOption
   baseMeshConfig <- setMeshConfigWithTables modelName mSchema meshConfig' tables'
   isMultiCloudEnabled <- L.getOptionLocal MultiCloudEnabled
-  let findAllMultiCloudOn = kvMultiCloudReadEnabled || fromMaybe False isMultiCloudEnabled
+  let findAllMultiCloudOn = baseMeshConfig.multiCloudReadEnabled || fromMaybe False isMultiCloudEnabled
   withKvRedisClouds baseMeshConfig {multiCloudReadEnabled = findAllMultiCloudOn}
 
 withKvRedisClouds :: L.MonadFlow m => MeshConfig -> m MeshConfig
@@ -276,7 +327,7 @@ withKvRedisClouds cfg = do
   mbClouds <- L.getOption KBT.KvRedisClouds
   pure $ maybe cfg (\clouds -> cfg {kvRedisClouds = clouds.cloudCodes}) mbClouds
 
-withUpdatedMeshConfigForFindAll :: forall table m a. (L.MonadFlow m, HasCallStack, ModelMeta table) => Proxy table -> (MeshConfig -> m a) -> m a
+withUpdatedMeshConfigForFindAll :: forall table m r a. (EsqDBFlow m r, HasCallStack, ModelMeta table) => Proxy table -> (MeshConfig -> m a) -> m a
 withUpdatedMeshConfigForFindAll _ mkAction = do
   updatedMeshConfig <- setMeshConfigForFindAll (modelTableName @table) (modelSchemaName @table) meshConfig
   mkAction updatedMeshConfig
