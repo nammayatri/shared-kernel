@@ -24,6 +24,8 @@ import Kernel.Types.Common
 
 data OSRMCfg = OSRMCfg
   { osrmUrl :: BaseUrl,
+    -- | The permissive-profile OSRM for navigation @/match@ only; @/match@ uses 'osrmUrl' when unset.
+    osrmPermissiveUrl :: Maybe BaseUrl,
     radiusDeviation :: Maybe Meters,
     trafficConfig :: Maybe OSRMTrafficConfig
   }
