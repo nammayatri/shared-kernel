@@ -58,66 +58,43 @@ createPayoutOrderWithEncryption mbEncryptionConfig serviceConfig req = case serv
   JuspayConfig cfg -> Juspay.createPayoutOrder cfg mbEncryptionConfig req
   StripeConfig cfg -> do
     connectedAccountId <- req.mConnectedAccountId & fromMaybeM (PayoutNotSent "connectedAccountId required for Stripe payout")
-
-    -- Check Fleet VA available balance and compute adjusted transfer amount if needed.
-    -- If fleetAvail + transferAmount < payoutAmount, top up the transfer to cover the shortfall.
-    let computeAdjustedTransfer = do
-          fleetBalance <- Stripe.getBalance cfg (Just connectedAccountId)
-          let fleetAvail = Stripe.getAvailableForCurrency req.currency fleetBalance
-          if fleetAvail + req.transferAmount >= req.amount
-            then pure (req.transferAmount, Nothing)
-            else do
-              let topUp = req.amount - fleetAvail - req.transferAmount
-                  adjustedAmt = req.transferAmount + topUp
-              -- Verify merchant (platform) VA can cover the increased transfer
-              merchantBalance <- Stripe.getBalance cfg Nothing
-              let merchantAvail = Stripe.getAvailableForCurrency req.currency merchantBalance
-              when (merchantAvail < adjustedAmt) $
-                throwError $
-                  InvalidRequest $
-                    "Merchant platform account has insufficient balance. Available: "
-                      <> show merchantAvail
-                      <> ", Required: "
-                      <> show adjustedAmt
-              logInfo $
-                "Fleet VA balance insufficient (available: "
-                  <> show fleetAvail
-                  <> "). Topping up transfer by "
-                  <> show topUp
-                  <> " -> adjusted transfer: "
-                  <> show adjustedAmt
-              pure (adjustedAmt, Just topUp)
-
-    (adjustedTransferAmount, merchantTopUpAmount) <-
-      withTryCatch "computeAdjustedTransfer" computeAdjustedTransfer
-        >>= either (throwError . PayoutNotSent . show) pure
-
     mCreateTransferResp <-
-      if adjustedTransferAmount /= 0
+      if req.transferAmount /= 0
         then
-          withTryCatch "createTransfer" (Stripe.createTransfer cfg (mkTransferReq connectedAccountId adjustedTransferAmount req))
+          withTryCatch "createTransfer" (Stripe.createTransfer cfg (mkTransferReq connectedAccountId req))
             >>= either rethrowTransferError (pure . Just)
         else pure Nothing
-    -- In case if external payout api call failed, we still need to store transferId and transferStatus
-    result <- withTryCatch "createExternalPayout" $ Stripe.createExternalPayout cfg req
-    createExternalPayoutResp <- case result of
-      Right resp -> pure resp
-      Left e -> do
-        let err = fromException @Payment.StripeError e
-            errorCode = err <&> toErrorCode
-            errorMessage = err >>= toMessage
-        logError $ "Error while create external payout : " <> show err <> "error code : " <> show errorCode <> "error message : " <> show errorMessage <> " orderId: " <> req.orderId
-        pure
-          CreateExternalPayoutResp
-            { orderId = req.orderId,
-              status = FAILURE,
-              orderType = Just req.orderType,
-              idAssignedByServiceProvider = Nothing,
-              amount = req.amount,
-              customerId = Just req.customerId
-            }
-    pure $ mkCreatePayoutOrderResp merchantTopUpAmount mCreateTransferResp createExternalPayoutResp
+    mbFleetAvail <-
+      withTryCatch "getBalance" (Stripe.getAvailableForCurrency req.currency <$> Stripe.getBalance cfg (Just connectedAccountId))
+        >>= either (\e -> logError ("Fleet balance read failed for orderId " <> req.orderId <> ": " <> show e) >> pure Nothing) (pure . Just)
+    createExternalPayoutResp <- case mbFleetAvail of
+      Just fleetAvail
+        | fleetAvail < req.amount -> do
+          let shortfall = "INSUFFICIENT_BALANCE: available " <> show fleetAvail <> ", required " <> show req.amount
+          logError $ "Fleet VA balance insufficient for orderId " <> req.orderId <> ": " <> shortfall
+          when (isNothing mCreateTransferResp) $ throwError $ PayoutNotSent shortfall
+          pure failedPayoutResp
+      _ ->
+        withTryCatch "createExternalPayout" (Stripe.createExternalPayout cfg req) >>= \case
+          Right resp -> pure resp
+          Left e -> do
+            let err = fromException @Payment.StripeError e
+                errorCode = err <&> toErrorCode
+                errorMessage = err >>= toMessage
+            logError $ "Error while create external payout : " <> show err <> "error code : " <> show errorCode <> "error message : " <> show errorMessage <> " orderId: " <> req.orderId
+            pure failedPayoutResp
+    pure $ mkCreatePayoutOrderResp mCreateTransferResp createExternalPayoutResp
   where
+    failedPayoutResp =
+      CreateExternalPayoutResp
+        { orderId = req.orderId,
+          status = FAILURE,
+          orderType = Just req.orderType,
+          idAssignedByServiceProvider = Nothing,
+          amount = req.amount,
+          customerId = Just req.customerId
+        }
+
     rethrowTransferError e = case fromException @Payment.StripeError e of
       Just stripeErr | isRefusedByStripe stripeErr -> throwError $ PayoutNotSent (show stripeErr)
       _ -> throwM e
@@ -128,21 +105,21 @@ createPayoutOrderWithEncryption mbEncryptionConfig serviceConfig req = case serv
       Payment.CardError _ -> True
       _ -> False
 
-    mkTransferReq :: Text -> HighPrecMoney -> CreatePayoutOrderReq -> CreateTransferReq
-    mkTransferReq connectedAccountId adjustedTransferAmount CreatePayoutOrderReq {..} =
+    mkTransferReq :: Text -> CreatePayoutOrderReq -> CreateTransferReq
+    mkTransferReq connectedAccountId CreatePayoutOrderReq {..} =
       let (senderAccountId, destinationAccount)
-            | adjustedTransferAmount > 0 = (TransferPlatformAccount, TransferConnectedAccount connectedAccountId)
+            | transferAmount > 0 = (TransferPlatformAccount, TransferConnectedAccount connectedAccountId)
             | otherwise = (TransferConnectedAccount connectedAccountId, TransferPlatformAccount)
        in CreateTransferReq
-            { amount = abs adjustedTransferAmount,
+            { amount = abs transferAmount,
               currency,
               senderAccountId,
               destinationAccount,
               description = Just remark
             }
 
-    mkCreatePayoutOrderResp :: Maybe HighPrecMoney -> Maybe CreateTransferResp -> CreateExternalPayoutResp -> CreatePayoutOrderResp
-    mkCreatePayoutOrderResp merchantTopUpAmount mTransferResp CreateExternalPayoutResp {..} =
+    mkCreatePayoutOrderResp :: Maybe CreateTransferResp -> CreateExternalPayoutResp -> CreatePayoutOrderResp
+    mkCreatePayoutOrderResp mTransferResp CreateExternalPayoutResp {..} =
       CreatePayoutOrderResp
         { orderId,
           status,
@@ -159,8 +136,7 @@ createPayoutOrderWithEncryption mbEncryptionConfig serviceConfig req = case serv
           refunds = Nothing,
           payments = Nothing,
           fulfillments = Nothing,
-          customerId,
-          merchantTopUpAmount
+          customerId
         }
 
 payoutOrderStatus ::
@@ -197,8 +173,7 @@ payoutOrderStatus serviceConfig req = case serviceConfig of
           refunds = Nothing,
           payments = Nothing,
           fulfillments = Nothing,
-          customerId,
-          merchantTopUpAmount = Nothing
+          customerId
         }
 
 createTransfer ::
