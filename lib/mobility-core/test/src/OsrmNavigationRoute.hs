@@ -21,18 +21,26 @@ import Kernel.External.Maps.OSRM.RoadsClient
   ( Location (..),
     MatchedPoint (..),
     NavigationCoordinates (..),
+    NavigationMatchRefusal (..),
+    NavigationMatchResp (..),
+    NavigationMatching (..),
+    NavigationRoute,
     OsrmMatchedPointsResp (..),
     OsrmNavigationRouteResp,
+    Polyline6Points (..),
     ViaPoint (..),
+    firstAndLastIndex,
     guideFallbackReasonFromBody,
     guidePointSnapRadiusMeters,
     navigationCoordinates,
+    navigationMatchRefusalFromBody,
     navigationRouteResp,
     noMatchReasonFromBody,
   )
 import Kernel.External.Maps.Types (LatLong (..))
 import Test.Tasty
 import Test.Tasty.HUnit
+import Web.HttpApiData (toUrlPiece)
 
 origin, via1, via2, stop1, destination :: LatLong
 origin = LatLong 12.94225 77.62204
@@ -262,6 +270,73 @@ refusesStepWithoutIntersections =
     (A.decode (A.encode (osrmResponse [])) :: Maybe OsrmNavigationRouteResp)
       @?= Nothing
 
+-- | An OSRM route along two points, asked without node ids.
+routeWithoutNodes :: [(A.Key, A.Value)]
+routeWithoutNodes =
+  [ "geometry" .= stepGeometry,
+    "distance" .= (154.9 :: Double),
+    "duration" .= (25.3 :: Double),
+    "legs"
+      .= [ A.object
+             [ "distance" .= (154.9 :: Double),
+               "duration" .= (25.3 :: Double),
+               "annotation" .= A.object ["distance" .= [96.5, 58.4 :: Double], "duration" .= [14.5, 10.8 :: Double], "speed" .= [6.7, 5.4 :: Double]],
+               "steps"
+                 .= [ A.object
+                        [ "geometry" .= stepGeometry,
+                          "distance" .= (154.9 :: Double),
+                          "duration" .= (25.3 :: Double),
+                          "name" .= ("Mahatma Gandhi Road" :: Text),
+                          "maneuver" .= A.object (maneuver <> ["bearing_before" .= (0 :: Double)]),
+                          "intersections" .= [fullIntersection]
+                        ]
+                    ]
+             ]
+         ]
+  ]
+
+readsNavigationMatch :: TestTree
+readsNavigationMatch =
+  testCase "a navigation match is read as a route with its confidence, and where each point landed" $ do
+    let matchedPoint = A.object ["location" .= startPoint, "name" .= ("" :: Text), "distance" .= (4.2 :: Double), "hint" .= ("f8ydjf" :: Text), "matchings_index" .= (0 :: Int)]
+        body =
+          A.object
+            [ "code" .= ("Ok" :: Text),
+              "matchings" .= [A.object (("confidence" .= (0.97 :: Double)) : routeWithoutNodes)],
+              "tracepoints" .= [matchedPoint, A.Null]
+            ]
+        expectedRoute = A.decode (A.encode (A.object routeWithoutNodes)) :: Maybe NavigationRoute
+    case A.decode (A.encode body) of
+      Just (NavigationMatchResp [NavigationMatching matchConfidence matchedRoute] [Just (MatchedPoint _ _ movedMeters _), Nothing]) -> do
+        matchConfidence @?= 0.97
+        Just matchedRoute @?= expectedRoute
+        movedMeters @?= 4.2
+      other -> assertFailure $ "unexpected match: " <> show other
+
+navigationMatchStopsOnlyAtTheEnds :: TestTree
+navigationMatchStopsOnlyAtTheEnds =
+  testCase "only the first and the last matched point are stops" $ do
+    firstAndLastIndex 2 @?= "0;1"
+    firstAndLastIndex 120 @?= "0;119"
+
+navigationMatchRefusals :: TestTree
+navigationMatchRefusals =
+  testCase "a navigation match OSRM cannot make is refused with the reason, and any other failure is not a refusal" $ do
+    navigationMatchRefusalFromBody "{\"code\":\"NoMatch\",\"message\":\"Could not match the trace.\"}" @?= Just (NavigationMatchRefusal "NoMatch" Nothing)
+    navigationMatchRefusalFromBody "{\"code\":\"TooBig\",\"message\":\"Too many trace coordinates\"}" @?= Just (NavigationMatchRefusal "TooBig" Nothing)
+    navigationMatchRefusalFromBody "{\"code\":\"NoSegment\",\"message\":\"Could not find a matching segment for coordinate 17\"}" @?= Just (NavigationMatchRefusal "NoSegment" (Just 17))
+    navigationMatchRefusalFromBody "{\"code\":\"NoSegment\"}" @?= Just (NavigationMatchRefusal "NoSegment" Nothing)
+    navigationMatchRefusalFromBody "{\"code\":\"InvalidUrl\",\"message\":\"URL string malformed\"}" @?= Nothing
+    navigationMatchRefusalFromBody "<html>502 Bad Gateway</html>" @?= Nothing
+
+navigationMatchSendsPolyline6 :: TestTree
+navigationMatchSendsPolyline6 =
+  testCase "points sent to a navigation match are written as one polyline6 line, with 6 decimals" $ do
+    toUrlPiece (Polyline6Points [LatLong 38.5 (-120.2), LatLong 40.7 (-120.95), LatLong 43.252 (-126.453)])
+      @?= "polyline6(_izlhA~rlgdF_{geC~ywl@_kwzCn`{nI)"
+    toUrlPiece (Polyline6Points [LatLong 12.971599 77.594563, LatLong 12.9716 77.594564])
+      @?= "polyline6(}cvvWe{~~rCAA)"
+
 osrmNavigationRouteTests :: TestTree
 osrmNavigationRouteTests =
   testGroup
@@ -280,5 +355,9 @@ osrmNavigationRouteTests =
       fallsBackWhenPointsDontFitTheRoads,
       doesNotFallBackOnOtherFailures,
       keepsOnlyNavigationFields,
-      refusesStepWithoutIntersections
+      refusesStepWithoutIntersections,
+      readsNavigationMatch,
+      navigationMatchStopsOnlyAtTheEnds,
+      navigationMatchRefusals,
+      navigationMatchSendsPolyline6
     ]

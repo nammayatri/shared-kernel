@@ -18,12 +18,14 @@ module Kernel.External.Maps.OSRM.RoadsClient where
 import Data.Aeson
 import qualified Data.Aeson as A
 import qualified Data.ByteString.Lazy as LBS
+import Data.Char (isDigit)
 import qualified Data.List.NonEmpty as NE
 import Data.OpenApi (NamedSchema (..), ToSchema (..), declareSchema, fromAesonOptions, genericDeclareNamedSchema)
 import qualified Data.Text as T
 import qualified Data.Vector as V
 import EulerHS.Prelude ((...))
 import qualified EulerHS.Types as Euler
+import qualified Kernel.External.Maps.Google.PolyLinePoints as PolyLine
 import qualified Kernel.External.Maps.Interface.Types as GetDistancesReq (GetDistancesReq (..))
 import qualified Kernel.External.Maps.Interface.Types as GetRoutesReq (GetRoutesReq (..))
 import qualified Kernel.External.Maps.Interface.Types as Maps
@@ -817,7 +819,7 @@ data MatchedPointsLog = MatchedPointsLog
 -- the sequence actually follows, in the direction it is travelled.
 --
 -- @radiusMeters@ is how far from its road a point may be (OSRM treats it like a GPS accuracy). OSRM matches at
--- most its @--max-matching-size@ points (99 on the Namma Yatri servers) in one call. When it matches none of
+-- most its @--max-matching-size@ points (400 on the Namma Yatri servers) in one call. When it matches none of
 -- the points, or there are too many, every entry is 'Nothing' (and the reason is logged), so the caller can
 -- carry on without hints; any other failure is thrown.
 getOsrmMatchedPoints ::
@@ -862,3 +864,131 @@ noMatchReasonFromBody :: LBS.ByteString -> Maybe Text
 noMatchReasonFromBody body = case A.decode body of
   Just (OsrmErrorBody code _) | code `elem` ["NoMatch", "TooBig"] -> Just code
   _ -> Nothing
+
+-- Map matching for navigation: the route along a sequence of points, with every turn. Separate from 'MatchAPI',
+-- which snap-to-road uses, and from 'MatchedPointsAPI', which doesn't return the route.
+
+-- | OSRM's match endpoint with every option navigation needs.
+type NavigationMatchAPI =
+  "match"
+    :> "v1"
+    :> Capture "profile" OSRMProfile
+    :> Capture "coordinates" Polyline6Points
+    :> MandatoryQueryParam "steps" Text
+    :> MandatoryQueryParam "overview" Text
+    :> MandatoryQueryParam "geometries" Text
+    :> MandatoryQueryParam "annotations" Text
+    :> MandatoryQueryParam "gaps" Text
+    :> MandatoryQueryParam "tidy" Text
+    :> MandatoryQueryParam "waypoints" Text
+    :> MandatoryQueryParam "radiuses" Text
+    :> Get '[JSON] NavigationMatchResp
+
+-- | Points as one polyline6 line, @polyline6(...)@, which OSRM reads like a list of coordinates. It takes a few
+-- characters a point instead of over twenty, so 400 points stay well within the 8 KB a URL may have; above that
+-- OSRM answers 414 URI Too Long. Coordinates keep 6 decimals (about 0.1 m).
+newtype Polyline6Points = Polyline6Points [Maps.LatLong]
+
+-- | The Google encoder writes 5 decimals, so each coordinate is given to it as its 6-decimal value scaled by 10. It
+-- is rounded first because the encoder rounds the differences between points, which would otherwise add up.
+instance ToHttpApiData Polyline6Points where
+  toUrlPiece (Polyline6Points points) = "polyline6(" <> PolyLine.encode (map (\(Maps.LatLong lat lon) -> Maps.LatLong (scaled lat) (scaled lon)) points) <> ")"
+    where
+      scaled degrees = fromIntegral (round (degrees * 1e6) :: Int) / 1e5
+
+-- | Where a sequence of points goes on the road network: the route along them, and where each point landed.
+data NavigationMatchResp = NavigationMatchResp
+  { -- | The route, in travel order. More than one piece when no single route fits all the points; there is then
+    -- a gap between each piece and the next.
+    matchings :: [NavigationMatching],
+    -- | One entry per point sent, 'Nothing' for a point OSRM could not match.
+    tracepoints :: [Maybe MatchedPoint]
+  }
+  deriving stock (Generic, Show, Eq)
+  deriving anyclass (FromJSON, ToJSON)
+
+data NavigationMatching = NavigationMatching
+  { confidence :: Double, -- from 0 to 1, 1 is very confident
+    route :: NavigationRoute
+  }
+  deriving stock (Generic, Show, Eq)
+  deriving anyclass (ToJSON)
+
+-- | OSRM gives a matching the fields of a route, with the confidence next to them.
+instance FromJSON NavigationMatching where
+  parseJSON = A.withObject "NavigationMatching" $ \o -> NavigationMatching <$> o A..: "confidence" <*> A.parseJSON (A.Object o)
+
+-- | Why OSRM could not match the points.
+data NavigationMatchRefusal = NavigationMatchRefusal
+  { -- | OSRM's error code: @NoMatch@ (no road fits the points), @NoSegment@ (a point has no road within its
+    -- radius) or @TooBig@ (more points than the server matches in one call).
+    reason :: Text,
+    -- | For @NoSegment@, the index of the point without a road, when OSRM names it.
+    unplacedPoint :: Maybe Int
+  }
+  deriving (Generic, Show, Eq)
+
+-- | OSRM's route along @points@, read as one trip in order, with every step. Only the first and the last point
+-- are stops; the others only shape the route.
+--
+-- @radiusMeters@ is how far from its road a point may be. The route carries no OSM node ids.
+--
+-- 'Left' when OSRM could not match the points, so the caller can try other points or another route; any other
+-- failure (timeout, server error) is thrown.
+getOsrmNavigationMatch ::
+  (NavigationRouteFlow m r) =>
+  Maybe Text ->
+  Maybe Text ->
+  BaseUrl ->
+  Maps.TravelMode ->
+  Int ->
+  [Maps.LatLong] ->
+  m (Either NavigationMatchRefusal NavigationMatchResp)
+getOsrmNavigationMatch entityId merchantCityId osrmUrl travelMode radiusMeters points
+  | pointCount < 2 = pure $ Left noMatch
+  | otherwise = do
+    let eulerClient = Euler.client (Proxy @NavigationMatchAPI)
+        radiuses = T.intercalate ";" (replicate pointCount (show radiusMeters))
+    rsp <-
+      callAPI
+        osrmUrl
+        (eulerClient (toOSRMProfile travelMode) (Polyline6Points points) "true" "full" "polyline6" "distance,duration,speed" "ignore" "false" (firstAndLastIndex pointCount) radiuses)
+        "osrm-navigation-match"
+        (Proxy @NavigationMatchAPI)
+    fork "Logging external API Call of OsrmNavigationMatchAPI OSRM" $
+      ApiCallLogger.pushExternalApiCallDataToKafka "OsrmNavigationMatchAPI" "OSRM" entityId merchantCityId (Just MatchedPointsLog {pointCount = pointCount, matchRadiusMeters = radiusMeters}) rsp
+    case rsp of
+      Right resp
+        | null resp.matchings -> pure $ Left noMatch
+        | otherwise -> pure $ Right resp
+      Left err
+        | Just refusal <- navigationMatchRefusal err -> do
+          logInfo $ "OSRM navigation match refused: " <> refusal.reason <> maybe "" ((" at point " <>) . show) refusal.unplacedPoint
+          pure $ Left refusal
+      Left err -> throwError $ FailedToCallOsrmMatchAPI (show err)
+  where
+    pointCount = length points
+    noMatch = NavigationMatchRefusal {reason = "NoMatch", unplacedPoint = Nothing}
+
+-- | OSRM's @waypoints@ value naming the first and the last of @count@ coordinates. Without it OSRM makes every
+-- coordinate a stop, and navigation would announce an arrival at each one.
+firstAndLastIndex :: Int -> Text
+firstAndLastIndex count = "0;" <> show (count - 1)
+
+-- | Why OSRM could not match the points; 'Nothing' for any other failure.
+navigationMatchRefusal :: ClientError -> Maybe NavigationMatchRefusal
+navigationMatchRefusal = \case
+  FailureResponse _ Response {responseBody} -> navigationMatchRefusalFromBody responseBody
+  _ -> Nothing
+
+-- | 'navigationMatchRefusal' for an OSRM error response body.
+navigationMatchRefusalFromBody :: LBS.ByteString -> Maybe NavigationMatchRefusal
+navigationMatchRefusalFromBody body = case A.decode body of
+  Just (OsrmErrorBody code mbMessage)
+    | code == "NoSegment" -> Just NavigationMatchRefusal {reason = code, unplacedPoint = mbMessage >>= coordinateInMessage}
+    | code `elem` ["NoMatch", "TooBig"] -> Just NavigationMatchRefusal {reason = code, unplacedPoint = Nothing}
+  _ -> Nothing
+
+-- | The coordinate an OSRM message names, e.g. 7 in "Could not find a matching segment for coordinate 7".
+coordinateInMessage :: Text -> Maybe Int
+coordinateInMessage = readMaybe . T.unpack . T.takeWhile isDigit . snd . T.breakOnEnd "coordinate "
