@@ -1,25 +1,25 @@
 module Kernel.Types.CloudTag
   ( cloudNameToCode,
     localCloudCode,
-    cloudFallbackEnabled,
-    kvMultiCloudReadEnabled,
+    kvCloudFallbackEnabledFor,
+    kvMultiCloudReadEnabledFor,
     tagLocalGuid,
     cloudCodeOfId,
   )
 where
 
+import qualified Data.Text as T
 import EulerHS.KVConnector.CloudTag (cloudCodeOfGuid, cloudNameToCode, localCloudCode, tagGuidWithCloud)
 import Kernel.Prelude
-import System.Environment (lookupEnv)
-import System.IO.Unsafe (unsafePerformIO)
 
-cloudFallbackEnabled :: Bool
-cloudFallbackEnabled = unsafePerformIO $ maybe False (`elem` ["true", "True", "TRUE", "1"]) <$> lookupEnv "KV_CLOUD_FALLBACK_ENABLED"
-{-# NOINLINE cloudFallbackEnabled #-}
+kvCloudFallbackEnabledFor :: Maybe [Text] -> Bool
+kvCloudFallbackEnabledFor = maybe False localCloudListed
 
-kvMultiCloudReadEnabled :: Bool
-kvMultiCloudReadEnabled = unsafePerformIO $ maybe False (`elem` ["true", "True", "TRUE", "1"]) <$> lookupEnv "KV_MULTI_CLOUD_READ_ENABLED"
-{-# NOINLINE kvMultiCloudReadEnabled #-}
+kvMultiCloudReadEnabledFor :: Maybe [Text] -> Bool
+kvMultiCloudReadEnabledFor = maybe False localCloudListed
+
+localCloudListed :: [Text] -> Bool
+localCloudListed clouds = maybe False (`elem` mapMaybe (cloudNameToCode . T.unpack) clouds) localCloudCode
 
 tagLocalGuid :: Text -> Text
 tagLocalGuid guid = maybe guid (`tagGuidWithCloud` guid) localCloudCode

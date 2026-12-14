@@ -22,6 +22,7 @@ import EulerHS.Prelude
 import GHC.Records
 import Kernel.Storage.Esqueleto.Logger (runLoggerIO)
 import Kernel.Types.App (MonadFlow)
+import Kernel.Types.InMemEnv (HasInMemEnv)
 import Kernel.Types.Time (MonadTime)
 import Kernel.Utils.Dhall (FromDhall)
 import Kernel.Utils.IOLogging
@@ -73,6 +74,6 @@ type HasEsqEnv m r = (HasEsq m r, HasField "esqDBEnv" r EsqDBEnv, HasField "requ
 
 type HasEsqReplica m r = (HasEsq m r, HasField "esqDBReplicaEnv" r EsqDBEnv)
 
-type EsqDBFlow m r = (HasEsqEnv m r, MonadFlow m)
+type EsqDBFlow m r = (HasEsqEnv m r, MonadFlow m, HasInMemEnv r)
 
 type EsqDBReplicaFlow m r = (HasEsqReplica m r, MonadFlow m)
