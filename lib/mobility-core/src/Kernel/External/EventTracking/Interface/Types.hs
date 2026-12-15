@@ -22,6 +22,7 @@ where
 
 import Data.Aeson
 import Deriving.Aeson
+import qualified Kernel.External.EventTracking.AppMonitor.Config as AppMonitorConfig
 import qualified Kernel.External.EventTracking.Breeze.Config as BreezeConfig
 import qualified Kernel.External.EventTracking.Clevertap.Config as ClevertapConfig
 import qualified Kernel.External.EventTracking.FirebaseAnalytics.Config as FirebaseAnalyticsConfig
@@ -35,6 +36,7 @@ data EventTrackingServiceConfig
   | ClevertapConfig ClevertapConfig.ClevertapCfg
   | FirebaseAnalyticsConfig FirebaseAnalyticsConfig.FirebaseAnalyticsCfg
   | BreezeConfig BreezeConfig.BreezeCfg
+  | AppMonitorConfig AppMonitorConfig.AppMonitorCfg
   deriving (Show, Generic)
   deriving (FromJSON, ToJSON) via CustomJSON '[SumTaggedObject "tag" "content"] EventTrackingServiceConfig
 
@@ -52,6 +54,7 @@ data EventTrackingReq = EventTrackingReq
     -- the Firebase installation id, plus the client platform. Only FirebaseAnalytics
     -- reads these; callers supply the value.
     appInstanceId :: Maybe Text,
-    platform :: Maybe DeviceType
+    platform :: Maybe DeviceType,
+    appPackageName :: Maybe Text
   }
   deriving (Show, Generic, ToJSON, FromJSON)

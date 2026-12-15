@@ -19,6 +19,8 @@ module Kernel.External.EventTracking.Interface
 where
 
 import Kernel.External.Encryption
+import qualified Kernel.External.EventTracking.AppMonitor.Config as Fields
+import qualified Kernel.External.EventTracking.AppMonitor.Flow as AppMonitorFlow
 import qualified Kernel.External.EventTracking.Breeze.Config as Fields
 import qualified Kernel.External.EventTracking.Breeze.Flow as BreezeFlow
 import qualified Kernel.External.EventTracking.Clevertap.Config as Fields
@@ -42,7 +44,8 @@ pushEvent ::
     CoreMetrics m,
     MonadFlow m,
     HasRequestId r,
-    MonadReader r m
+    MonadReader r m,
+    HasField "sessionId" r (Maybe Text)
   ) =>
   EventTrackingServiceConfig ->
   EventTrackingReq ->
@@ -55,6 +58,7 @@ pushEvent config req
     ClevertapConfig clevertapCfg -> ClevertapFlow.pushEvent clevertapCfg req
     FirebaseAnalyticsConfig firebaseCfg -> FirebaseAnalyticsFlow.pushEvent firebaseCfg req
     BreezeConfig breezeCfg -> BreezeFlow.pushEvent breezeCfg req
+    AppMonitorConfig appMonitorCfg -> AppMonitorFlow.pushEvent appMonitorCfg req
 
 isEnabled :: EventTrackingServiceConfig -> Bool
 isEnabled = \case
@@ -62,6 +66,7 @@ isEnabled = \case
   ClevertapConfig cfg -> cfg.enabled
   FirebaseAnalyticsConfig cfg -> cfg.enabled
   BreezeConfig cfg -> cfg.enabled
+  AppMonitorConfig cfg -> cfg.enabled
 
 providerName :: EventTrackingServiceConfig -> Text
 providerName = \case
@@ -69,3 +74,4 @@ providerName = \case
   ClevertapConfig _ -> "Clevertap"
   FirebaseAnalyticsConfig _ -> "FirebaseAnalytics"
   BreezeConfig _ -> "Breeze"
+  AppMonitorConfig _ -> "AppMonitor"

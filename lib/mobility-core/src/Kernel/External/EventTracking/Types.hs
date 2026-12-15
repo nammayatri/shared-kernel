@@ -31,11 +31,12 @@ data EventTrackingService
   | Clevertap
   | FirebaseAnalytics
   | Breeze
+  | AppMonitor
   deriving (Show, Read, Eq, Ord, Generic, ToJSON, FromJSON)
 
 -- | List of all available event tracking services
 availableEventTrackingServices :: [EventTrackingService]
-availableEventTrackingServices = [Moengage, Clevertap, FirebaseAnalytics, Breeze]
+availableEventTrackingServices = [Moengage, Clevertap, FirebaseAnalytics, Breeze, AppMonitor]
 
 instance (HasSqlValueSyntax be String) => HasSqlValueSyntax be EventTrackingService where
   sqlValueSyntax = autoSqlValueSyntax
