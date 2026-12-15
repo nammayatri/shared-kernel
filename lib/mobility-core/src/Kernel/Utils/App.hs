@@ -45,7 +45,7 @@ import Data.Default.Class
 import qualified Data.HashMap.Internal as HM
 import Data.List (lookup)
 import Data.String.Conversions
-import qualified Data.Text as T (pack, unpack)
+import qualified Data.Text as T (null, pack, unpack)
 import Data.UUID.V4 (nextRandom)
 import EulerHS.Api (ApiTag (..))
 import qualified EulerHS.Language as L
@@ -260,7 +260,7 @@ withModifiedEnv' appAPI = withModifiedEnvFn $ \req env requestId sessionId mbTok
           updLogEnv = appendLogTag sessionId $ appendLogTag requestId appEnv.loggerEnv
           updLogEnv' = updateLogLevelAndRawSql mbLogLevel updLogEnv
       let requestId' = bool Nothing (Just requestId) appEnv.shouldLogRequestId
-          sessionId' = bool Nothing (Just sessionId) appEnv.shouldLogRequestId
+          sessionId' = if appEnv.shouldLogRequestId || not (T.null sessionId) then Just sessionId else Nothing
       newFlowRt <- L.updateLoggerContext (L.appendLogContext $ "requestId-" <> requestId <> " " <> url) $ flowRuntime env
       newOptionsLocal <- newMVar mempty
       let newFlowRt' = newFlowRt {R._optionsLocal = newOptionsLocal}

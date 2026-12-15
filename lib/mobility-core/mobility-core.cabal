@@ -78,6 +78,10 @@ library
       Kernel.External.ChallanSearch.Types
       Kernel.External.Encryption
       Kernel.External.EventTracking
+      Kernel.External.EventTracking.AppMonitor.API
+      Kernel.External.EventTracking.AppMonitor.Config
+      Kernel.External.EventTracking.AppMonitor.Flow
+      Kernel.External.EventTracking.AppMonitor.Types
       Kernel.External.EventTracking.Breeze.API
       Kernel.External.EventTracking.Breeze.Config
       Kernel.External.EventTracking.Breeze.Flow
