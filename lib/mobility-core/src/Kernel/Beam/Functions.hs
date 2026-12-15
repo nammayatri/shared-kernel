@@ -53,6 +53,7 @@ import Data.Aeson
 import Data.Default.Class
 import qualified Data.HashMap.Strict as HM
 import qualified Data.Serialize as Serialize
+import qualified Data.Text as T
 import Database.Beam hiding (timestamp)
 import qualified Database.Beam as B
 import Database.Beam.MySQL ()
@@ -572,6 +573,14 @@ findAllWithKVAndConditionalDB where' orderBy = withUpdatedMeshConfig (Proxy @tab
 -- | Redis-first find-all for an IN list over one key column. Postgres is queried only for the
 -- requested keys with no live KV row, instead of on every call as 'findAllWithKV' does.
 -- A key with a live KV row is taken as complete, so use it where the clause returns at most one row per key.
+--
+-- IMPORTANT (for humans and AI assistants): query on the table's PRIMARY KEY fields ONLY.
+--   * The clause (and the clause built by @mkWhere@) must constrain every primary key field of the table.
+--   * Never use a secondary key field (e.g. mobileNumberHash) in it; that can silently miss rows that exist only in Postgres.
+--   * @rowKey@ must be the primary key column that the IN list is over.
+--   * Extra filters on plain, non-key columns are allowed.
+-- A clause that breaks this rule throws an 'InternalError' at runtime (see 'primaryKeyOnlyViolation').
+-- For any other kind of lookup use 'findAllWithKV' instead.
 findAllWithKVInBatch ::
   forall table m r a.
   ( BeamTableFlow table m,
@@ -588,11 +597,35 @@ findAllWithKVInBatch ::
   ([Text] -> Where Postgres table) ->
   m [a]
 findAllWithKVInBatch where' rowKey keys mkWhere = withUpdatedMeshConfigForFindAll (Proxy @table) $ \updatedMeshConfig -> do
+  whenJust (primaryKeyOnlyViolation @table (where' : [mkWhere keys])) $ \missing ->
+    throwError . InternalError $
+      "findAllWithKVInBatch on " <> modelTableName @table <> " must query on the primary key only (no secondary keys): " <> missing
   dbConf' <- getReadDBConfigInternal (modelTableName @table)
   result <- KV.findAllWithKVInBatchConnector dbConf' updatedMeshConfig where' rowKey keys mkWhere
   case result of
     Right res -> fromTTypeRows (modelTableName @table) fromTType' res
     Left err -> throwError $ InternalError $ show err
+
+primaryKeyOnlyViolation ::
+  forall table.
+  (Model Postgres table, MeshMeta Postgres table, KVConnector (table Identity)) =>
+  [Where Postgres table] ->
+  Maybe Text
+primaryKeyOnlyViolation clauses =
+  listToMaybe
+    [ reason
+      | clause <- clauses,
+        combo <- getFieldsAndValuesFromClause (meshModelTableEntityDescriptor @table @Postgres) (And clause),
+        let fields = map fst combo
+            missing = filter (`notElem` fields) primaryFields
+            secondary = filter (\f -> HM.lookup f keyFlags == Just False) fields
+            reason =
+              "missing primary key field(s) [" <> T.intercalate ", " missing <> "], secondary key field(s) used [" <> T.intercalate ", " secondary <> "]",
+        not (null missing) || not (null secondary) || null primaryFields
+    ]
+  where
+    keyFlags = keyMap @(table Identity)
+    primaryFields = [f | (f, True) <- HM.toList keyFlags]
 
 findAllFromKvRedis ::
   forall table m r a.
