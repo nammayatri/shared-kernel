@@ -147,6 +147,7 @@ data Category
   | BUS_PREV_STOP_CROSSED
   | DRIVER_STARTED_RETURN_TRIP
   | SHARED_CAB_ALLOCATION
+  | EARLY_RIDE_END_SAFETY_CHECK
   deriving (Show, Eq, Read, Generic, Ord, ToSchema, ToJSON, FromJSON)
 
 $(mkBeamInstancesForEnum ''Category)
