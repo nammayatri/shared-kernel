@@ -677,11 +677,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795275134,
-        "narHash": "sha256-YipcHaccHV3uxnPPB8t1ApxJEU91SITwC/Vf69sp9To=",
+        "lastModified": 1796641682,
+        "narHash": "sha256-W54buaAh3jnfXjJKDKa8FOMhIjPFKoXS7toUA9u1YP4=",
         "owner": "nammayatri",
         "repo": "euler-hs",
-        "rev": "ee7dc90353094e1724bcbc4eb3351bb2afea090e",
+        "rev": "fb800cc386be427dd01895cfd51ecda5a5728bd8",
         "type": "github"
       },
       "original": {

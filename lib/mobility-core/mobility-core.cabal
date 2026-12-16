@@ -1058,6 +1058,7 @@ test-suite mobility-core-tests
       DistanceCalculation
       HdfcCbxMapping
       HedisClusterPipeline
+      IOProfilerTests
       Jose
       KmsSecrets
       MorthV2CryptoTests

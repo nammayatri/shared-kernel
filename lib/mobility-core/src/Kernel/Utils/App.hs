@@ -268,14 +268,12 @@ withModifiedEnv' appAPI = withModifiedEnvFn $ \req env requestId sessionId mbTok
       let newFlowRt' = newFlowRt {R._optionsLocal = newOptionsLocal}
       runFlowR newFlowRt' appEnv $ L.setOptionLocal ApiTag sanitizedUrl
       let actorInfo' = ActorInfo {actorType = UNKNOWN, actorId = Just requestId} -- to be modified further in api handler; actorId must not depend on shouldLogRequestId
-      -- Per-request IO profiling, only when IO_PROFILE_DIR is set (see Kernel.Tools.IOProfiler).
-      mbProfileDir <- lookupEnv "IO_PROFILE_DIR"
-      -- 'newIOProfiler' is 'Nothing' if the file cannot be set up (e.g. unwritable IO_PROFILE_DIR): the request goes on unprofiled.
-      mbProfiler <- case mbProfileDir of
-        Nothing -> pure Nothing
-        Just dir ->
-          IOP.newIOProfiler dir requestId sanitizedUrl $ \summary ->
-            runFlowR newFlowRt' (appEnv & field' @"loggerEnv" .~ updLogEnv') $ logTagInfo "IO_PROFILE" summary
+      -- Per-request IO profiling, only when IO_PROFILE_DIR is set (see Kernel.Tools.IOProfiler). The
+      -- variable is read once, not per request. 'Nothing' if it is unset/blank, the request is not
+      -- sampled, or the file cap is reached: the request goes on unprofiled.
+      mbProfiler <-
+        IOP.newIOProfilerFromEnv requestId sanitizedUrl $ \summary ->
+          runFlowR newFlowRt' (appEnv & field' @"loggerEnv" .~ updLogEnv') $ logTagInfo "IO_PROFILE" summary
       whenJust mbProfiler $ \profiler ->
         runFlowR newFlowRt' appEnv $ L.setOptionLocal EIOP.IOProfileSinkKey (IOP.profilerSink profiler)
       pure $
@@ -295,8 +293,11 @@ withModifiedEnvFn modifierFn f env = \req resp -> do
   ((requestId, sessionId), mbToken) <- getSessionInfo $ Wai.requestHeaders req
   modifiedEnv <- modifierFn req env requestId sessionId mbToken
   let app = f modifiedEnv
-  -- Closes the request's IO profile (if any) once the response is out and its forks are done.
-  app req resp `finally` whenJust modifiedEnv.appEnv.loggerEnv.ioProfiler IOP.markResponded
+  -- Closes the request's IO profile once the response is out and its forks are done. Without a profiler
+  -- (the default) the request runs exactly as before: no 'finally', no mask.
+  case modifiedEnv.appEnv.loggerEnv.ioProfiler of
+    Nothing -> app req resp
+    Just profiler -> app req resp `finally` IOP.markResponded profiler
   where
     getSessionInfo headers = do
       let mbRequestId = lookup "x-request-id" headers

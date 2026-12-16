@@ -73,6 +73,7 @@ import Kernel.Prelude
 import qualified Kernel.Storage.Beam.SystemConfigs as BeamSC
 import qualified Kernel.Storage.InMem as IM
 import qualified Kernel.Tools.ARTUtils as A
+import qualified Kernel.Tools.IOProfiler as IOP
 import Kernel.Types.CacheFlow (CacheFlow)
 import Kernel.Types.CloudTag (kvCloudFallbackEnabledFor, kvMultiCloudReadEnabledFor)
 import Kernel.Types.Common
@@ -1020,11 +1021,13 @@ deleteInternal updatedMeshConfig whereClause = profileDb @table "delete" (Just w
 
 -- | Records one logical DB operation for the request's IO profile (no-op when
 -- profiling is off): the table and, for reads/updates/deletes, the where clause
--- as (column, value) pairs, so repeated identical queries can be detected.
+-- as @column=#hash@ pairs. The values are hashed (see 'IOP.redactWhere'), never
+-- written: they carry ids, tokens and phone numbers. Equal values give equal
+-- hashes, so repeated identical queries can still be detected.
 profileDb :: forall table m a. BeamTableFlow table m => Text -> Maybe (Where Postgres table) -> m a -> m a
 profileDb op mbWhere =
   withIOProfile "db" op $
-    modelTableName @table <> maybe "" (\w -> " " <> show (getFieldsAndValuesFromClause (meshModelTableEntityDescriptor @table @Postgres) (And w))) mbWhere
+    modelTableName @table <> maybe "" (\w -> " " <> IOP.redactWhere (getFieldsAndValuesFromClause (meshModelTableEntityDescriptor @table @Postgres) (And w))) mbWhere
 
 logQueryData ::
   (MonadFlow m, EsqDBFlow m r) =>

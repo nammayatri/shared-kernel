@@ -1,69 +1,127 @@
 {-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE StrictData #-}
 
 -- | Optional per-request IO profiler.
 --
--- When the environment variable @IO_PROFILE_DIR@ is set, every request gets an
--- 'IOProfiler' that collects one JSON line per recorded event and writes them
--- all to @<dir>/<requestId>.jsonl@ at the end (see below), so the request never
--- waits on the disk. Events come from two places:
+-- When the environment variable @IO_PROFILE_DIR@ is set (read once, on first use; an empty or blank
+-- value counts as unset), a request gets an 'IOProfiler' that collects one JSON line per recorded
+-- event and writes them to @<dir>/<requestId>-<random>.jsonl@ at the end, so the request never waits
+-- on the disk. Events come from two places:
 --
---   * shared-kernel's own hooks (Redis, DB, HTTP, Kafka, in-mem cache, timed
---     steps, forks), recorded through 'Kernel.Types.Logging.withIOProfile';
+--   * shared-kernel's own hooks (Redis, DB, HTTP, Kafka, in-mem cache, timed steps, forks), recorded
+--     through 'Kernel.Types.Logging.withIOProfile';
 --   * euler-hs, which reports every physical SQL / KV-Redis call to the
 --     'EulerHS.Extra.IOProfile.IOProfileSink' built by 'profilerSink'.
 --
--- The events are written, followed by one @meta/write@ line with the time the
--- write took, and one @IO_PROFILE@ summary line is logged, once the response has
--- been sent and every forked thread of the request has finished, or
--- 'forkWaitMicros' after the response if some fork is still running then.
--- Events still in memory when the process dies are lost.
+-- Safety rules (the profiler must never hurt the service it observes):
+--
+--   * Redis keys, DB where-values and SQL literals are never written as they are (they carry auth
+--     tokens, ids, phone numbers): see 'redactKey', 'redactWhere', 'stripSqlLiterals'.
+--   * Files are created with mode 0600 and never overwritten; the directory is created with mode 0700
+--     and an existing group- or world-writable directory is refused.
+--   * Optional sampling (@IO_PROFILE_SAMPLE_EVERY@=N: one request in N, default 1 = all) and a cap on
+--     the files one process writes (@IO_PROFILE_MAX_FILES@, default 'defaultMaxFiles').
+--   * At most 'maxEventsPerRequest' events are kept per request (an event is about 1 KB with its six
+--     text fields, so about 5 MB per request at the cap); the rest are only counted, in the totals and
+--     in a @meta/dropped@ line.
+--   * No disk access on the request thread: one background writer thread drains a bounded queue of
+--     'queueSize' profiles (about 80 MB at the cap, worst case). A full queue drops the profile (the
+--     summary line says @written:false@); the request never waits for it.
+--   * Once a profile has been handed to the writer, later events are ignored (no memory is kept for them).
+--
+-- The profile is handed to the writer, and one @IO_PROFILE@ summary line is logged, once the response
+-- has been sent and every forked thread of the request has finished, or 'forkWaitMicros' after the
+-- response if some fork is still running then. Events still in memory when the process dies are lost.
 module Kernel.Tools.IOProfiler
   ( IOProfiler,
     IOProfEvent (..),
+    ProfileQueue,
+    newIOProfilerFromEnv,
     newIOProfiler,
+    newProfileQueue,
+    chooseProfileDir,
+    prepareProfileDir,
     profilerSink,
     recordIOEvent,
+    recordIOEventWith,
+    mkEvent,
+    threadLabel,
     nowMs,
     forkStarted,
     forkFinished,
     markResponded,
+    redactKey,
+    redactTarget,
+    redactWhere,
+    stripSqlLiterals,
   )
 where
 
-import Control.Concurrent (forkIO)
+import Control.Concurrent (ThreadId, forkIOWithUnmask)
+import Control.Concurrent.STM (atomically, isFullTBQueue, newTBQueueIO, readTBQueue, writeTBQueue)
+import Control.Concurrent.STM.TBQueue (TBQueue)
+import Control.Exception (evaluate)
+import Crypto.Hash.Algorithms (SHA256)
+import qualified Crypto.MAC.HMAC as HMAC
+import Crypto.Random (getRandomBytes)
 import qualified Data.Aeson as A
+import Data.Bits ((.&.))
+import Data.ByteArray.Encoding (Base (Base16), convertToBase)
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy.Char8 as BL
-import Data.Char (isAlphaNum)
+import Data.Char (isAlpha, isAlphaNum, isDigit)
 import qualified Data.IORef as IR
+import Data.List (stripPrefix)
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import qualified Data.UUID as UUID
 import qualified Data.UUID.V4 as UUID
 import qualified EulerHS.Extra.IOProfile as EIOP
 import Kernel.Prelude
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist)
+import System.Environment (lookupEnv)
 import qualified System.IO as IO
+import System.IO.Unsafe (unsafePerformIO)
+import qualified System.Posix.Files as PF
+import qualified System.Posix.IO as PIO
 
 data ProfState = ProfState
-  { psActiveForks :: !Int,
-    psResponded :: !Bool,
-    psFinished :: !Bool
+  { psActiveForks :: Int,
+    psResponded :: Bool,
+    psFinished :: Bool
   }
+
+-- | The events of one request. 'Closed' once the profile has been handed to the writer: later events
+-- are ignored.
+data Events
+  = -- | kept events (newest first), how many are kept, how many were dropped over the cap
+    Open [IOProfEvent] Int Int
+  | Closed
+
+-- | Running total of one "layer/kind": call count and summed ms. The fields are strict ('StrictData'),
+-- so an update stores two numbers, not a chain of unevaluated additions.
+data Tot = Tot Int Double
+
+-- | Jobs for the writer thread. Bounded: see 'queueSize'.
+type ProfileQueue = TBQueue (IO ())
 
 data IOProfiler = IOProfiler
   { ipRequestId :: Text,
     ipUrl :: Text,
     ipFilePath :: FilePath,
-    -- | Events recorded so far, newest first. 'Nothing' once they have been written: later events
-    -- are dropped.
-    ipEvents :: IR.IORef (Maybe [IOProfEvent]),
-    -- | "layer/kind" -> (call count, summed ms)
-    ipTotals :: IR.IORef (M.Map Text (Int, Double)),
+    ipStartedAt :: Double,
+    ipQueue :: ProfileQueue,
+    ipEvents :: IR.IORef Events,
+    -- | "layer/kind" -> totals
+    ipTotals :: IR.IORef (M.Map Text Tot),
     ipState :: IR.IORef ProfState,
     ipLogSummary :: Text -> IO ()
   }
 
+-- | All fields are strict ('StrictData'), so building an event evaluates its fields: it holds no
+-- unevaluated thunk over a query result, a 'ThreadId' or a where clause.
 data IOProfEvent = IOProfEvent
   { layer :: Text,
     kind :: Text,
@@ -75,6 +133,21 @@ data IOProfEvent = IOProfEvent
     parentThread :: Maybe Text,
     ok :: Bool
   }
+
+-- | Builds an event. Use this (or record syntax), not positional 'IOProfEvent', so that adding a field
+-- later is a one-place change. The target is cut to 'maxTargetChars'; the parent thread text is
+-- evaluated too (a strict field only evaluates the 'Just', not what is inside it).
+mkEvent :: Text -> Text -> Text -> Text -> Double -> Double -> Text -> Maybe Text -> Bool -> IOProfEvent
+mkEvent l k o t s e th pth isOk =
+  IOProfEvent l k o (T.take maxTargetChars t) s e th (forceMaybe pth) isOk
+  where
+    forceMaybe (Just x) = x `seq` Just x
+    forceMaybe Nothing = Nothing
+
+-- | A thread id as text. Call it where the event is built: the 'Text' is evaluated by the strict field,
+-- so the 'ThreadId' (which keeps its thread from being garbage collected) is not retained.
+threadLabel :: ThreadId -> Text
+threadLabel = show
 
 instance A.ToJSON IOProfEvent where
   toJSON e =
@@ -95,101 +168,332 @@ instance A.ToJSON IOProfEvent where
 nowMs :: IO Double
 nowMs = (\t -> realToFrac t * 1000) <$> getPOSIXTime
 
--- | Creates the profiler for one request/job, or 'Nothing' if its file cannot be set up (unwritable
--- directory, ...): profiling must never stop the request it observes, so the caller just carries on
--- without one. Any handle opened before a failure is closed again.
-newIOProfiler :: FilePath -> Text -> Text -> (Text -> IO ()) -> IO (Maybe IOProfiler)
-newIOProfiler dir reqId reqUrl logSummary = (Just <$> acquire) `catchAny` \_ -> pure Nothing
-  where
-    acquire = do
+-- Limits ---------------------------------------------------------------------------------------------
+
+-- | Events kept per request; more are only counted. Each event holds six 'Text' fields, about 1 KB.
+maxEventsPerRequest :: Int
+maxEventsPerRequest = 5000
+
+-- | Finished profiles waiting for the writer. 'maxEventsPerRequest' x ~1 KB x 'queueSize' is the most
+-- the queue can hold (about 80 MB); profiles of requests still running come on top of that.
+queueSize :: Int
+queueSize = 16
+
+maxTargetChars :: Int
+maxTargetChars = 512
+
+-- | A where clause is cut to this many @(column, value)@ groups.
+maxWhereGroups :: Int
+maxWhereGroups = 20
+
+-- | Files one process writes before it stops profiling, unless @IO_PROFILE_MAX_FILES@ says otherwise.
+-- It stops a forgotten @IO_PROFILE_DIR@ from filling a disk; a perf run that needs more raises it or
+-- samples with @IO_PROFILE_SAMPLE_EVERY@. Reaching it is logged once on stderr.
+defaultMaxFiles :: Int
+defaultMaxFiles = 50000
+
+-- | How long to wait, after the response, for forks that are still running. A fork that never ends
+-- (a long-lived loop) would otherwise keep the profile open and the summary unlogged for ever.
+forkWaitMicros :: Int
+forkWaitMicros = 30 * 1000 * 1000
+
+-- Process-wide configuration, read once --------------------------------------------------------------
+
+data ProfileConfig = ProfileConfig
+  { pcDir :: FilePath,
+    pcSampleEvery :: Int,
+    pcMaxFiles :: Int,
+    -- | requests seen (for sampling)
+    pcSeen :: IR.IORef Int,
+    -- | profiles started (for the file cap)
+    pcStarted :: IR.IORef Int,
+    pcQueue :: ProfileQueue
+  }
+
+-- | The directory the profile files go to, from the value of @IO_PROFILE_DIR@. Unset, empty or only
+-- blanks means profiling is off (an empty value must not mean "write into /"). Pure, so it can be tested
+-- without touching the process environment.
+chooseProfileDir :: Maybe String -> Maybe FilePath
+chooseProfileDir mbRaw = case fmap (T.unpack . T.strip . T.pack) mbRaw of
+  Just dir@(_ : _) -> Just dir
+  _ -> Nothing
+
+-- | Makes sure the profile directory exists and only its owner can write to it: a missing directory is
+-- created with mode 0700; an existing one that group or others can write to is refused (another user
+-- could plant files or links in it).
+prepareProfileDir :: FilePath -> IO ()
+prepareProfileDir dir = do
+  existed <- doesDirectoryExist dir
+  if existed
+    then do
+      mode <- PF.fileMode <$> PF.getFileStatus dir
+      when (mode .&. 0o022 /= 0) . ioError $ userError "the directory is writable by group or others"
+    else do
       createDirectoryIfMissing True dir
-      -- The request id comes from a client header: keep only safe file-name characters. Those are not
-      -- unique ("a/b" and "ab" collide, and so do repeated ids), so every profiler also gets a random
-      -- suffix; the original id stays in the header line.
-      let safeName = T.unpack . T.take 64 $ T.filter (\c -> isAlphaNum c || c == '-' || c == '_') reqId
-      suffix <- T.unpack . T.take 8 . UUID.toText <$> UUID.nextRandom
-      let path = dir <> "/" <> (if null safeName then "unknown" else safeName) <> "-" <> suffix <> ".jsonl"
-      startedAt <- nowMs
-      -- The header is written now, before the request does any work, so an unwritable file is found
-      -- here; the events are appended at the end.
-      IO.withFile path IO.WriteMode $ \h -> do
-        IO.hSetEncoding h IO.utf8
-        BL.hPutStrLn h $ A.encode (A.object ["kind" A..= ("request" :: Text), "requestId" A..= reqId, "url" A..= reqUrl, "start" A..= startedAt])
-      eventsRef <- IR.newIORef (Just [])
-      totalsRef <- IR.newIORef M.empty
-      stateRef <- IR.newIORef (ProfState 0 False False)
-      pure
-        IOProfiler
-          { ipRequestId = reqId,
-            ipUrl = reqUrl,
-            ipFilePath = path,
-            ipEvents = eventsRef,
-            ipTotals = totalsRef,
-            ipState = stateRef,
-            ipLogSummary = logSummary
-          }
+      PF.setFileMode dir 0o700
 
--- | Keeps the event in memory (no disk access on the request path) and adds it to the totals.
-recordIOEvent :: IOProfiler -> IOProfEvent -> IO ()
-recordIOEvent p e = do
-  IR.atomicModifyIORef' p.ipTotals $ \m ->
-    (M.insertWith add (e.layer <> "/" <> e.kind) (1, e.endMs - e.startMs) m, ())
-  IR.atomicModifyIORef' p.ipEvents $ \evs -> ((e :) <$> evs, ())
+-- | A queue for 'newIOProfiler'.
+newProfileQueue :: IO ProfileQueue
+newProfileQueue = newTBQueueIO (fromIntegral queueSize)
+
+-- | Read once, on first use (the first request), not per request; later changes to the environment are
+-- ignored. 'Nothing' (profiling off) also when the directory cannot be prepared; that is said once on
+-- stderr. Starts the writer thread.
+{-# NOINLINE profileConfig #-}
+profileConfig :: Maybe ProfileConfig
+profileConfig = unsafePerformIO $ do
+  mbDir <- chooseProfileDir <$> lookupEnv "IO_PROFILE_DIR"
+  case mbDir of
+    Nothing -> pure Nothing
+    Just dir -> (Just <$> start dir) `catchAny` \e -> do
+      IO.hPutStrLn IO.stderr ("IO_PROFILE_DIR=" <> dir <> " is ignored, profiling is off: " <> show e)
+      pure Nothing
   where
-    add (c1, t1) (c2, t2) = (c1 + c2, t1 + t2)
+    start dir = do
+      prepareProfileDir dir
+      sampleEvery <- max 1 . fromMaybe 1 . (>>= readMaybe) <$> lookupEnv "IO_PROFILE_SAMPLE_EVERY"
+      maxFiles <- max 0 . fromMaybe defaultMaxFiles . (>>= readMaybe) <$> lookupEnv "IO_PROFILE_MAX_FILES"
+      seen <- IR.newIORef 0
+      started <- IR.newIORef 0
+      queue <- newProfileQueue
+      -- the writer must not inherit a mask from whichever thread happens to evaluate this first
+      _ <- forkIOWithUnmask $ \unmask -> unmask . forever $ do
+        job <- atomically (readTBQueue queue)
+        job `catchAny` \_ -> pure ()
+      pure ProfileConfig {pcDir = dir, pcSampleEvery = sampleEvery, pcMaxFiles = maxFiles, pcSeen = seen, pcStarted = started, pcQueue = queue}
 
--- | The sink handed to euler-hs: turns its physical-call events into profile lines.
+-- | A secret that lives only in this process: hashes in the profile cannot be reversed by someone who
+-- only has the files.
+{-# NOINLINE profileSalt #-}
+profileSalt :: BS.ByteString
+profileSalt = unsafePerformIO (getRandomBytes 32)
+
+-- Creating a profiler --------------------------------------------------------------------------------
+
+data Admission = Admit | RefuseFirst | Refuse
+
+-- | The profiler for one request/job, or 'Nothing' when @IO_PROFILE_DIR@ is not set, the request is not
+-- sampled, or the file cap is reached. Does no disk access and never throws.
+newIOProfilerFromEnv :: Text -> Text -> (Text -> IO ()) -> IO (Maybe IOProfiler)
+newIOProfilerFromEnv reqId reqUrl logSummary = case profileConfig of
+  Nothing -> pure Nothing
+  Just cfg -> do
+    n <- IR.atomicModifyIORef' cfg.pcSeen (\c -> (c + 1, c))
+    if n `mod` cfg.pcSampleEvery /= 0
+      then pure Nothing
+      else do
+        admission <- IR.atomicModifyIORef' cfg.pcStarted $ \c ->
+          if c < cfg.pcMaxFiles then (c + 1, Admit) else if c == cfg.pcMaxFiles then (c + 1, RefuseFirst) else (c, Refuse)
+        case admission of
+          Admit -> (Just <$> newIOProfiler cfg.pcQueue cfg.pcDir reqId reqUrl logSummary) `catchAny` \_ -> pure Nothing
+          RefuseFirst -> do
+            IO.hPutStrLn IO.stderr ("IO_PROFILE_MAX_FILES=" <> show cfg.pcMaxFiles <> " reached, no more requests are profiled in this process")
+            pure Nothing
+          Refuse -> pure Nothing
+
+-- | A profiler that will write @<dir>/<requestId>-<random>.jsonl@ through the given queue. No disk access.
+newIOProfiler :: ProfileQueue -> FilePath -> Text -> Text -> (Text -> IO ()) -> IO IOProfiler
+newIOProfiler queue dir reqId reqUrl logSummary = do
+  -- The request id comes from a client header: keep only safe file-name characters. Those are not
+  -- unique ("a/b" and "ab" collide, and so do repeated ids), so every profiler also gets a random
+  -- suffix; the original id stays in the header line.
+  let safeName = T.unpack . T.take 64 $ T.filter (\c -> isAlphaNum c || c == '-' || c == '_') reqId
+  suffix <- T.unpack . T.take 8 . UUID.toText <$> UUID.nextRandom
+  startedAt <- nowMs
+  eventsRef <- IR.newIORef (Open [] 0 0)
+  totalsRef <- IR.newIORef M.empty
+  stateRef <- IR.newIORef (ProfState 0 False False)
+  pure
+    IOProfiler
+      { ipRequestId = reqId,
+        ipUrl = reqUrl,
+        ipFilePath = dir <> "/" <> (if null safeName then "unknown" else safeName) <> "-" <> suffix <> ".jsonl",
+        ipStartedAt = startedAt,
+        ipQueue = queue,
+        ipEvents = eventsRef,
+        ipTotals = totalsRef,
+        ipState = stateRef,
+        ipLogSummary = logSummary
+      }
+
+-- Recording ------------------------------------------------------------------------------------------
+
+-- | 'recordIOEventWith' for an event that is already built.
+recordIOEvent :: IOProfiler -> IOProfEvent -> IO ()
+recordIOEvent p e = recordIOEventWith p e.layer e.kind e.startMs e.endMs e
+
+-- | Keeps the event in memory (no disk access on the request path) and adds the call to the totals.
+-- The event is an unevaluated argument: it is only built (redaction, hashing) when there is room for
+-- it, and building it evaluates its strict fields. An event that cannot be built (an exception while
+-- redacting) is counted as dropped. Once the profile is closed, nothing is kept or counted.
+recordIOEventWith :: IOProfiler -> Text -> Text -> Double -> Double -> IOProfEvent -> IO ()
+recordIOEventWith p lay k start end ev = do
+  room <- hasRoom <$> IR.readIORef p.ipEvents
+  built <- if room then (Just <$> evaluate ev) `catchAny` \_ -> pure Nothing else pure Nothing
+  counted <- IR.atomicModifyIORef' p.ipEvents $ \case
+    Closed -> (Closed, False)
+    Open evs n d -> case built of
+      Just e | n < maxEventsPerRequest -> (Open (e : evs) (n + 1) d, True)
+      _ -> (Open evs n (d + 1), True)
+  when counted . IR.atomicModifyIORef' p.ipTotals $ \m ->
+    (M.insertWith addTot (lay <> "/" <> k) (Tot 1 (end - start)) m, ())
+  where
+    hasRoom (Open _ n _) = n < maxEventsPerRequest
+    hasRoom Closed = False
+    addTot (Tot c1 t1) (Tot c2 t2) = Tot (c1 + c2) (t1 + t2)
+
+-- | The sink handed to euler-hs: turns its physical-call events into profile lines. The caller's
+-- code location (@Module:line@) is the event's @op@; SQL text has its literals removed (they carry the
+-- values of the query).
 profilerSink :: IOProfiler -> EIOP.IOProfileSink
 profilerSink p = EIOP.IOProfileSink $ \e ->
-  recordIOEvent p $
-    IOProfEvent
-      "physical"
-      ( case e.ioKind of
-          EIOP.SqlCall -> "sql"
-          EIOP.KvRedisCall -> "kvredis"
-      )
-      ""
-      e.ioTarget
-      e.ioStartMs
-      e.ioEndMs
-      e.ioThread
-      Nothing
-      e.ioOk
+  let (kindText, targetText) = case e.ioKind of
+        EIOP.SqlCall -> ("sql", stripSqlLiterals e.ioTarget)
+        EIOP.KvRedisCall -> ("kvredis", e.ioTarget)
+   in recordIOEventWith p "physical" kindText e.ioStartMs e.ioEndMs $
+        mkEvent "physical" kindText e.ioCaller targetText e.ioStartMs e.ioEndMs e.ioThread Nothing e.ioOk
+
+-- Redaction ------------------------------------------------------------------------------------------
+
+-- | A short keyed hash: the same value gives the same text within this process (so repeated identical
+-- calls can still be spotted), but it cannot be turned back into the value.
+redactValue :: Text -> Text
+redactValue v =
+  "#" <> T.take 10 (TE.decodeUtf8 (convertToBase Base16 (HMAC.hmacGetDigest (HMAC.hmac profileSalt (TE.encodeUtf8 v) :: HMAC.HMAC SHA256))))
+
+-- | A Redis or in-memory cache key without its dynamic parts. Only the first two @:@-separated segments
+-- can stay, and only when they look like code constants (letters, @_@ and @-@, at most 40 characters:
+-- @rider-platform@, @authTokenCacheKey@); every later segment (an id, a token, a phone) becomes a keyed
+-- hash. A first or second segment that mixes in other characters keeps only the part of its letters that
+-- ends in @-@ or @_@ (@driver-location-3f2c@ keeps @driver-location-@) and hashes the rest. A dynamic
+-- value made only of letters in the first two positions would stay, so keys should keep such values
+-- after the second segment.
+redactKey :: Text -> Text
+redactKey = T.intercalate ":" . zipWith seg [0 :: Int ..] . T.splitOn ":"
+  where
+    seg i s
+      | T.null s = s
+      | i >= 2 = redactValue s
+      | T.length s <= maxConstantChars && T.all isConstantChar s = s
+      | otherwise =
+          let kept = T.take maxConstantChars . T.dropWhileEnd (\c -> c /= '-' && c /= '_') $ T.takeWhile isConstantChar s
+           in kept <> redactValue (T.drop (T.length kept) s)
+    isConstantChar c = isAlpha c || c == '_' || c == '-'
+    maxConstantChars = 40
+
+-- | The text recorded for a hook's target: keys are redacted, anything else is passed on as it is.
+redactTarget :: Text -> Text -> Text
+redactTarget k t
+  | k == "rediskey" || k == "inmem" = redactKey t
+  | otherwise = t
+
+-- | A DB where clause (groups of @(column, value)@ pairs) with every value replaced by a keyed hash;
+-- only the first 'maxWhereGroups' groups are kept.
+redactWhere :: [[(Text, Text)]] -> Text
+redactWhere groups =
+  T.intercalate " | " [T.intercalate "," [c <> "=" <> redactValue v | (c, v) <- g] | g <- take maxWhereGroups groups]
+
+-- | SQL text with every literal replaced by @?@, so that only its shape is left: table and column names
+-- stay, values do not. Handled: @'...'@ strings (@''@ is a quote inside), @E'...'@ strings (where a
+-- backslash escapes the next character, so @E'a\\'SECRET'@ is one string), dollar-quoted strings
+-- (@$$...$$@, @$tag$...$tag$@), numbers (@12.5@, @1e10@, @0x1F@), and @--@ and @/* */@ comments (dropped).
+-- Parameters (@$1@) and @"quoted identifiers"@ stay. A literal that is never closed swallows the rest
+-- of the text. Postgres rules are assumed (@standard_conforming_strings@ on: a backslash is an escape
+-- only in @E'...'@).
+stripSqlLiterals :: Text -> Text
+stripSqlLiterals = T.pack . go . T.unpack
+  where
+    go :: String -> String
+    go [] = []
+    go ('\'' : cs) = '?' : go (skipQuoted False cs)
+    go ('"' : cs) = let (ident, rest) = quotedIdent cs in '"' : ident <> go rest
+    go ('-' : '-' : cs) = go (dropWhile (/= '\n') cs)
+    go ('/' : '*' : cs) = go (skipComment cs)
+    go ('$' : cs@(d : _))
+      | isDigit d = let (ds, rest) = span isDigit cs in '$' : ds <> go rest
+    go ('$' : cs) = case span isIdentChar cs of
+      (tag, '$' : rest) | validTag tag -> '?' : go (skipDollar tag rest)
+      _ -> '$' : go cs
+    go cs@(c : _)
+      | isIdentStart c =
+          let (word, rest) = span isIdentChar cs
+           in case rest of
+                ('\'' : rest') | word == "E" || word == "e" -> '?' : go (skipQuoted True rest')
+                _ -> word <> go rest
+      | isDigit c = '?' : go (dropWhile (\x -> isAlphaNum x || x == '.' || x == '_') cs)
+    go (c : cs) = c : go cs
+
+    isIdentStart c = isAlpha c || c == '_'
+    isIdentChar c = isAlphaNum c || c == '_'
+    validTag [] = True
+    validTag (t : _) = isIdentStart t
+
+    -- the text after the opening quote; a doubled quote is a quote inside the string
+    skipQuoted :: Bool -> String -> String
+    skipQuoted _ [] = []
+    skipQuoted e ('\'' : '\'' : r) = skipQuoted e r
+    skipQuoted _ ('\'' : r) = r
+    skipQuoted True ('\\' : _ : r) = skipQuoted True r
+    skipQuoted e (_ : r) = skipQuoted e r
+
+    -- the text after the opening @$tag$@
+    skipDollar :: String -> String -> String
+    skipDollar _ [] = []
+    skipDollar tag ('$' : r) = case stripPrefix (tag <> "$") r of
+      Just rest -> rest
+      Nothing -> skipDollar tag r
+    skipDollar tag (_ : r) = skipDollar tag r
+
+    skipComment :: String -> String
+    skipComment [] = []
+    skipComment ('*' : '/' : r) = r
+    skipComment (_ : r) = skipComment r
+
+    -- the text after the opening double quote, up to and including the closing one
+    quotedIdent :: String -> (String, String)
+    quotedIdent [] = ([], [])
+    quotedIdent ('"' : '"' : r) = let (a, b) = quotedIdent r in ('"' : '"' : a, b)
+    quotedIdent ('"' : r) = ("\"", r)
+    quotedIdent (c : r) = let (a, b) = quotedIdent r in (c : a, b)
+
+-- Fork counting and finishing ---------------------------------------------------------------------------
+
+-- | Profiling must never break the code it watches: a failure inside it is dropped.
+safely :: IO () -> IO ()
+safely action = action `catchAny` \_ -> pure ()
 
 forkStarted :: IOProfiler -> IO ()
 forkStarted p = IR.atomicModifyIORef' p.ipState $ \s -> (s {psActiveForks = s.psActiveForks + 1}, ())
 
 forkFinished :: IOProfiler -> IO ()
-forkFinished p = do
+forkFinished p = safely $ do
   IR.atomicModifyIORef' p.ipState $ \s -> (s {psActiveForks = s.psActiveForks - 1}, ())
   finishIfDone p
 
--- | How long to wait, after the response, for forks that are still running. A fork that never ends
--- (a long-lived loop) would otherwise keep the file open and the summary unlogged for ever.
-forkWaitMicros :: Int
-forkWaitMicros = 30 * 1000 * 1000
-
+-- | Call once the response is out (from a cleanup that runs even if the request failed). Only atomic
+-- updates and a queue write: it never blocks and never throws. The timer thread is started outside the
+-- caller's mask, so it can be killed.
 markResponded :: IOProfiler -> IO ()
-markResponded p = do
+markResponded p = safely $ do
   IR.atomicModifyIORef' p.ipState $ \s -> (s {psResponded = True}, ())
   finishIfDone p
   -- Forks still running: finish anyway after 'forkWaitMicros'. Does nothing if they finish first.
   forksLeft <- psActiveForks <$> IR.readIORef p.ipState
-  when (forksLeft > 0) . void . forkIO $ (threadDelay forkWaitMicros >> finishAfterWait p) `catchAny` \_ -> pure ()
+  when (forksLeft > 0) . void . forkIOWithUnmask $ \unmask ->
+    unmask (threadDelay forkWaitMicros >> finishAfterWait p) `catchAny` \_ -> pure ()
 
--- | Writes the events and logs the summary exactly once, when the response has
--- been sent and no forked thread is still running.
+-- | Closes the profile exactly once (one atomic state change), when the response has been sent and no
+-- forked thread is still running.
 finishIfDone :: IOProfiler -> IO ()
 finishIfDone p = do
   shouldFinish <- IR.atomicModifyIORef' p.ipState $ \s ->
     if s.psResponded && s.psActiveForks <= 0 && not s.psFinished
       then (s {psFinished = True}, True)
       else (s, False)
-  when shouldFinish $ writeEventsAndSummary p
+  when shouldFinish $ hand p
 
--- | Called 'forkWaitMicros' after the response: if forks are still running, writes one
--- @meta/timeout@ line naming how many, then writes the events and logs the summary. Events those forks
--- record later are dropped (the events have been written by then).
+-- | Called 'forkWaitMicros' after the response: if forks are still running, records one @meta/timeout@
+-- event naming how many, then closes the profile. Events those forks record later are ignored.
 finishAfterWait :: IOProfiler -> IO ()
 finishAfterWait p = do
   mbForksLeft <- IR.atomicModifyIORef' p.ipState $ \s ->
@@ -198,28 +502,30 @@ finishAfterWait p = do
       else (s {psFinished = True}, Just s.psActiveForks)
   whenJust mbForksLeft $ \forksLeft -> do
     now <- nowMs
-    recordIOEvent p $
-      IOProfEvent "meta" "timeout" "close" (show forksLeft <> " forks still running") now now "" Nothing False
-    writeEventsAndSummary p
+    recordIOEvent p $ mkEvent "meta" "timeout" "close" (show forksLeft <> " forks still running") now now "" Nothing False
+    hand p
 
--- | Writes every event kept in memory, then one @meta/write@ line with the time that write took (not
--- added to the totals: it is the profiler's own cost, after the response), then logs the summary.
--- A failing write (full disk, ...) must not reach the application: the events are dropped and the
--- summary says so. Only synchronous exceptions are caught ('catchAny' rethrows asynchronous ones).
-writeEventsAndSummary :: IOProfiler -> IO ()
-writeEventsAndSummary p = do
-  mbEvents <- IR.atomicModifyIORef' p.ipEvents (Nothing,)
-  let events = reverse (fromMaybe [] mbEvents)
+-- | Hands the finished profile to the writer thread. One STM transaction checks the queue and writes to
+-- it, so it never blocks. If the queue is full the profile is dropped and the summary says so.
+hand :: IOProfiler -> IO ()
+hand p = do
+  queued <- atomically $ do
+    full <- isFullTBQueue p.ipQueue
+    if full then pure False else writeTBQueue p.ipQueue (writeEventsAndSummary True p) >> pure True
+  unless queued $ writeEventsAndSummary False p
+
+-- | Takes the events (later ones are ignored), writes them to a new 0600 file when @doWrite@ is set, and
+-- logs the summary. A failing write (full disk, ...) must not reach the application: the events are
+-- dropped and the summary says so. Only synchronous exceptions are caught ('catchAny' rethrows
+-- asynchronous ones).
+writeEventsAndSummary :: Bool -> IOProfiler -> IO ()
+writeEventsAndSummary doWrite p = do
+  evs <- IR.atomicModifyIORef' p.ipEvents (Closed,)
+  let (events, dropped) = case evs of
+        Open es _ d -> (reverse es, d)
+        Closed -> ([], 0)
   t0 <- nowMs
-  written <-
-    ( IO.withFile p.ipFilePath IO.AppendMode $ \h -> do
-        IO.hSetEncoding h IO.utf8
-        mapM_ (BL.hPutStrLn h . A.encode) events
-        t1 <- nowMs
-        BL.hPutStrLn h . A.encode $ IOProfEvent "meta" "write" "events" (show (length events) <> " events") t0 t1 "" Nothing True
-        pure (Just (t1 - t0))
-      )
-      `catchAny` \_ -> pure Nothing
+  written <- if doWrite then writeOnce events dropped t0 `catchAny` \_ -> pure Nothing else pure Nothing
   ts <- IR.readIORef p.ipTotals
   let summary =
         A.object
@@ -227,7 +533,24 @@ writeEventsAndSummary p = do
             "url" A..= p.ipUrl,
             "file" A..= p.ipFilePath,
             "events" A..= length events,
+            "dropped" A..= dropped,
+            "written" A..= isJust written,
             "writeMs" A..= written,
-            "totals" A..= M.map (\(c, ms) -> A.object ["count" A..= c, "ms" A..= ms]) ts
+            "totals" A..= M.map (\(Tot c ms) -> A.object ["count" A..= c, "ms" A..= ms]) ts
           ]
-  p.ipLogSummary . decodeUtf8 . BL.toStrict $ A.encode summary
+  p.ipLogSummary (decodeUtf8 . BL.toStrict $ A.encode summary) `catchAny` \_ -> pure ()
+  where
+    writeOnce events dropped t0 =
+      bracket (openNew p.ipFilePath) IO.hClose $ \h -> do
+        BL.hPutStrLn h $ A.encode (A.object ["kind" A..= ("request" :: Text), "requestId" A..= p.ipRequestId, "url" A..= p.ipUrl, "start" A..= p.ipStartedAt])
+        mapM_ (BL.hPutStrLn h . A.encode) events
+        when (dropped > 0) $ do
+          now <- nowMs
+          BL.hPutStrLn h . A.encode $ mkEvent "meta" "dropped" "cap" (show dropped <> " events over the cap of " <> show maxEventsPerRequest) now now "" Nothing True
+        t1 <- nowMs
+        BL.hPutStrLn h . A.encode $ mkEvent "meta" "write" "events" (show (length events) <> " events") t0 t1 "" Nothing True
+        pure (Just (t1 - t0))
+    -- mode 0600 (owner only), and O_EXCL so an existing file (or a planted symlink) is never opened
+    openNew path = do
+      fd <- PIO.openFd path PIO.WriteOnly PIO.defaultFileFlags {PIO.creat = Just 0o600, PIO.exclusive = True}
+      PIO.fdToHandle fd
