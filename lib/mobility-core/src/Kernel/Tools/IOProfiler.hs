@@ -26,12 +26,14 @@
 --     text fields, so about 5 MB per request at the cap); the rest are only counted, in the totals and
 --     in a @meta/dropped@ line.
 --   * No disk access on the request thread: one background writer thread drains a bounded queue of
---     'queueSize' profiles (about 80 MB at the cap, worst case). A full queue drops the profile (the
---     summary line says @written:false@); the request never waits for it.
+--     'queueSize' profiles (about 80 MB at the cap, worst case). A full queue drops the profile: the
+--     request thread only bumps a counter (it neither writes nor logs, and the dropped events are not
+--     kept), and the writer thread reports the count on stderr after its next job.
 --   * The events are taken at the moment the profile is handed to the writer (or dropped because the queue
 --     is full); later events are ignored, so no memory is kept for them while the profile waits.
 --
--- The profile is handed to the writer, and one @IO_PROFILE@ summary line is logged, once the response
+-- The profile is handed to the writer, and one @IO_PROFILE@ summary line is logged (by the writer, after
+-- the write), once the response
 -- has been sent and every forked thread of the request has finished, or 'forkWaitMicros' after the
 -- response if some fork is still running then. Events still in memory when the process dies are lost.
 module Kernel.Tools.IOProfiler
@@ -41,6 +43,7 @@ module Kernel.Tools.IOProfiler
     newIOProfilerFromEnv,
     newIOProfiler,
     newProfileQueue,
+    takeDroppedProfiles,
     chooseProfileDir,
     prepareProfileDir,
     profilerSink,
@@ -272,6 +275,7 @@ profileConfig = unsafePerformIO $ do
       _ <- forkIOWithUnmask $ \unmask -> unmask . forever $ do
         job <- atomically (readTBQueue queue)
         job `catchAny` \_ -> pure ()
+        reportDroppedProfiles `catchAny` \_ -> pure ()
       pure ProfileConfig {pcDir = dir, pcSampleEvery = sampleEvery, pcMaxFiles = maxFiles, pcSeen = seen, pcStarted = started, pcQueue = queue}
 
 -- | A secret that lives only in this process: hashes in the profile cannot be reversed by someone who
@@ -279,6 +283,22 @@ profileConfig = unsafePerformIO $ do
 {-# NOINLINE profileSalt #-}
 profileSalt :: BS.ByteString
 profileSalt = unsafePerformIO (getRandomBytes 32)
+
+-- | Profiles dropped because the writer queue was full, not yet reported. Only a count: a dropped
+-- profile is not kept.
+{-# NOINLINE droppedProfiles #-}
+droppedProfiles :: IR.IORef Int
+droppedProfiles = unsafePerformIO (IR.newIORef 0)
+
+-- | The number of profiles dropped since the last call (and resets it).
+takeDroppedProfiles :: IO Int
+takeDroppedProfiles = IR.atomicModifyIORef' droppedProfiles (0,)
+
+-- | Run by the writer thread after each job: says on stderr how many profiles the full queue dropped.
+reportDroppedProfiles :: IO ()
+reportDroppedProfiles = do
+  n <- takeDroppedProfiles
+  when (n > 0) $ IO.hPutStrLn IO.stderr ("IO_PROFILE: " <> show n <> " profiles dropped, the writer queue was full")
 
 -- Creating a profiler --------------------------------------------------------------------------------
 
@@ -543,25 +563,26 @@ finishAfterWait p = do
 
 -- | Takes the events (later ones are ignored from now on) and hands them to the writer thread. One STM
 -- transaction checks the queue and writes to it, so it never blocks. If the queue is full the profile is
--- dropped, with no disk access on this thread, and the summary says so.
+-- dropped: only a counter is bumped on this thread (no disk access, no logging), and the writer thread
+-- reports the count ('reportDroppedProfiles').
 hand :: IOProfiler -> IO ()
 hand p = do
   evs <- IR.atomicModifyIORef' p.ipEvents (Closed,)
   queued <- atomically $ do
     full <- isFullTBQueue p.ipQueue
-    if full then pure False else writeTBQueue p.ipQueue (writeEventsAndSummary True p evs) >> pure True
-  unless queued $ writeEventsAndSummary False p evs
+    if full then pure False else writeTBQueue p.ipQueue (writeEventsAndSummary p evs) >> pure True
+  unless queued $ IR.atomicModifyIORef' droppedProfiles (\n -> (n + 1, ()))
 
--- | Writes the events to a new 0600 file when @doWrite@ is set, and logs the summary. A failing write
+-- | Writes the events to a new 0600 file and logs the summary. Runs on the writer thread. A failing write
 -- (full disk, ...) must not reach the application: the events are dropped and the summary says so. Only synchronous exceptions are caught ('catchAny' rethrows
 -- asynchronous ones).
-writeEventsAndSummary :: Bool -> IOProfiler -> Events -> IO ()
-writeEventsAndSummary doWrite p evs = do
+writeEventsAndSummary :: IOProfiler -> Events -> IO ()
+writeEventsAndSummary p evs = do
   let (events, dropped) = case evs of
         Open es _ d -> (reverse es, d)
         Closed -> ([], 0)
   t0 <- nowMs
-  written <- if doWrite then writeOnce events dropped t0 `catchAny` \_ -> pure Nothing else pure Nothing
+  written <- writeOnce events dropped t0 `catchAny` \_ -> pure Nothing
   ts <- IR.readIORef p.ipTotals
   let summary =
         A.object

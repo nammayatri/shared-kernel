@@ -248,6 +248,7 @@ writerTests =
             s <- readIORef summary
             assertBool ("summary: " <> T.unpack s) ("\"written\":true" `T.isInfixOf` s),
       testCase "a full queue drops the profile and markResponded does not wait" $ do
+        _ <- takeDroppedProfiles
         queue <- newTBQueueIO 1
         summary <- newIORef ""
         atomically (writeTBQueue queue (threadDelay (10 * 1000 * 1000))) -- a stalled writer's job
@@ -255,7 +256,11 @@ writerTests =
         r <- timeout (2 * 1000 * 1000) (markResponded p)
         assertEqual "markResponded returned" (Just ()) r
         s <- readIORef summary
-        assertBool ("summary: " <> T.unpack s) ("\"written\":false" `T.isInfixOf` s),
+        assertEqual "nothing logged on the request thread" "" s
+        dropped <- takeDroppedProfiles
+        assertEqual "the drop is counted" 1 dropped
+        again <- takeDroppedProfiles
+        assertEqual "taking the count resets it" 0 again,
       testCase "events recorded after the profile was handed to the writer are ignored" $
         withProfiler $
           \p queue _ summary -> do
