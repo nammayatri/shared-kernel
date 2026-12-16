@@ -30,6 +30,7 @@ ioProfilerTests =
       redactWhereTests,
       stripSqlLiteralsTests,
       chooseProfileDirTests,
+      chooseProfileTests,
       eventTests,
       writerTests,
       prepareProfileDirTests
@@ -129,6 +130,15 @@ chooseProfileDirTests =
     chooseProfileDir (Just "  \t") @?= Nothing
     chooseProfileDir (Just " /tmp/prof ") @?= Just "/tmp/prof"
 
+chooseProfileTests :: TestTree
+chooseProfileTests =
+  testCase "chooseProfile: IO_MEMPROFILE_DIR wins, blank values count as unset" $ do
+    chooseProfile (Just "/m") (Just "/a") @?= Just ("/m", IOAndMemory)
+    chooseProfile Nothing (Just "/a") @?= Just ("/a", IOOnly)
+    chooseProfile (Just "") (Just "/a") @?= Just ("/a", IOOnly)
+    chooseProfile (Just "  ") (Just " ") @?= Nothing
+    chooseProfile Nothing Nothing @?= Nothing
+
 -- Events and the writer ------------------------------------------------------------------------------
 
 eventTests :: TestTree
@@ -187,10 +197,13 @@ lazyOkFromResult = do
 
 -- | A profiler that writes through a queue we drain by hand, into a fresh temporary directory.
 withProfiler :: (IOProfiler -> ProfileQueue -> FilePath -> IORef Text -> IO a) -> IO a
-withProfiler act = withTempDir $ \dir -> do
+withProfiler = withProfilerMode IOOnly
+
+withProfilerMode :: ProfileMode -> (IOProfiler -> ProfileQueue -> FilePath -> IORef Text -> IO a) -> IO a
+withProfilerMode mode act = withTempDir $ \dir -> do
   queue <- newProfileQueue
   summary <- newIORef ""
-  p <- newIOProfiler queue dir "req/1" "/some/url" (writeIORef summary)
+  p <- newIOProfiler mode queue dir "req/1" "/some/url" (writeIORef summary)
   act p queue dir summary
 
 withTempDir :: (FilePath -> IO a) -> IO a
@@ -252,7 +265,7 @@ writerTests =
         queue <- newTBQueueIO 1
         summary <- newIORef ""
         atomically (writeTBQueue queue (threadDelay (10 * 1000 * 1000))) -- a stalled writer's job
-        p <- newIOProfiler queue "/nonexistent-dir-never-created" "r" "/u" (writeIORef summary)
+        p <- newIOProfiler IOOnly queue "/nonexistent-dir-never-created" "r" "/u" (writeIORef summary)
         r <- timeout (2 * 1000 * 1000) (markResponded p)
         assertEqual "markResponded returned" (Just ()) r
         s <- readIORef summary

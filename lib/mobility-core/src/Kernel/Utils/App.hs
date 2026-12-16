@@ -268,9 +268,10 @@ withModifiedEnv' appAPI = withModifiedEnvFn $ \req env requestId sessionId mbTok
       let newFlowRt' = newFlowRt {R._optionsLocal = newOptionsLocal}
       runFlowR newFlowRt' appEnv $ L.setOptionLocal ApiTag sanitizedUrl
       let actorInfo' = ActorInfo {actorType = UNKNOWN, actorId = Just requestId} -- to be modified further in api handler; actorId must not depend on shouldLogRequestId
-      -- Per-request IO profiling, only when IO_PROFILE_DIR is set (see Kernel.Tools.IOProfiler). The
-      -- variable is read once, not per request. 'Nothing' if it is unset/blank, the request is not
-      -- sampled, or the file cap is reached: the request goes on unprofiled.
+      -- Per-request profiling, only when IO_PROFILE_DIR (IO calls) or IO_MEMPROFILE_DIR (IO calls and bytes
+      -- allocated) is set (see Kernel.Tools.IOProfiler). The variables are read once, not per request.
+      -- 'Nothing' if neither is set (blank counts as unset), the request is not sampled, or the file cap is
+      -- reached: the request goes on unprofiled.
       mbProfiler <-
         IOP.newIOProfilerFromEnv requestId sanitizedUrl $ \summary ->
           runFlowR newFlowRt' (appEnv & field' @"loggerEnv" .~ updLogEnv') $ logTagInfo "IO_PROFILE" summary

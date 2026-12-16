@@ -40,11 +40,13 @@ module Kernel.Tools.IOProfiler
   ( IOProfiler,
     IOProfEvent (..),
     ProfileQueue,
+    ProfileMode (..),
     newIOProfilerFromEnv,
     newIOProfiler,
     newProfileQueue,
     takeDroppedProfiles,
     chooseProfileDir,
+    chooseProfile,
     prepareProfileDir,
     profilerSink,
     recordIOEvent,
@@ -85,6 +87,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import qualified Data.UUID as UUID
 import qualified Data.UUID.V4 as UUID
 import qualified EulerHS.Extra.IOProfile as EIOP
+import GHC.Conc (getAllocationCounter)
 import Kernel.Prelude
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist)
 import System.Environment (lookupEnv)
@@ -123,8 +126,16 @@ data IOProfiler = IOProfiler
     -- | "layer/kind" -> totals
     ipTotals :: IR.IORef (M.Map Text Tot),
     ipState :: IR.IORef ProfState,
-    ipLogSummary :: Text -> IO ()
+    ipLogSummary :: Text -> IO (),
+    -- | Allocation counter of the creating thread at creation. 'Just' only for profiles asked for with
+    -- @IO_MEMPROFILE_DIR@; when 'Nothing' no allocation counter is ever read.
+    ipAllocStart :: Maybe Int64
   }
+
+-- | What a profile records: IO calls and times only (@IO_PROFILE_DIR@), or also the bytes allocated
+-- (@IO_MEMPROFILE_DIR@).
+data ProfileMode = IOOnly | IOAndMemory
+  deriving stock (Eq, Show)
 
 -- | All fields are strict ('StrictData'), so building an event evaluates its fields: it holds no
 -- unevaluated thunk over a query result, a 'ThreadId' or a where clause.
@@ -215,6 +226,7 @@ forkWaitMicros = 30 * 1000 * 1000
 
 data ProfileConfig = ProfileConfig
   { pcDir :: FilePath,
+    pcMode :: ProfileMode,
     pcSampleEvery :: Int,
     pcMaxFiles :: Int,
     -- | requests seen (for sampling)
@@ -230,6 +242,15 @@ data ProfileConfig = ProfileConfig
 chooseProfileDir :: Maybe String -> Maybe FilePath
 chooseProfileDir mbRaw = case fmap (T.unpack . T.strip . T.pack) mbRaw of
   Just dir@(_ : _) -> Just dir
+  _ -> Nothing
+
+-- | What the environment asks for, from the values of @IO_MEMPROFILE_DIR@ and @IO_PROFILE_DIR@: the
+-- directory and the 'ProfileMode'. @IO_MEMPROFILE_DIR@ wins when both are set; a blank value counts as
+-- unset, so a blank @IO_MEMPROFILE_DIR@ neither overrides @IO_PROFILE_DIR@ nor points the files at @/@.
+chooseProfile :: Maybe String -> Maybe String -> Maybe (FilePath, ProfileMode)
+chooseProfile memRaw ioRaw = case (chooseProfileDir memRaw, chooseProfileDir ioRaw) of
+  (Just dir, _) -> Just (dir, IOAndMemory)
+  (_, Just dir) -> Just (dir, IOOnly)
   _ -> Nothing
 
 -- | Makes sure the profile directory exists and only its owner can write to it: a missing directory is
@@ -256,15 +277,15 @@ newProfileQueue = newTBQueueIO (fromIntegral queueSize)
 {-# NOINLINE profileConfig #-}
 profileConfig :: Maybe ProfileConfig
 profileConfig = unsafePerformIO $ do
-  mbDir <- chooseProfileDir <$> lookupEnv "IO_PROFILE_DIR"
-  case mbDir of
+  choice <- chooseProfile <$> lookupEnv "IO_MEMPROFILE_DIR" <*> lookupEnv "IO_PROFILE_DIR"
+  case choice of
     Nothing -> pure Nothing
-    Just dir ->
-      (Just <$> start dir) `catchAny` \e -> do
-        IO.hPutStrLn IO.stderr ("IO_PROFILE_DIR=" <> dir <> " is ignored, profiling is off: " <> show e)
+    Just (dir, mode) ->
+      (Just <$> start dir mode) `catchAny` \e -> do
+        IO.hPutStrLn IO.stderr ("the profile directory " <> dir <> " is ignored, profiling is off: " <> show e)
         pure Nothing
   where
-    start dir = do
+    start dir mode = do
       prepareProfileDir dir
       sampleEvery <- max 1 . fromMaybe 1 . (>>= readMaybe) <$> lookupEnv "IO_PROFILE_SAMPLE_EVERY"
       maxFiles <- max 0 . fromMaybe defaultMaxFiles . (>>= readMaybe) <$> lookupEnv "IO_PROFILE_MAX_FILES"
@@ -276,7 +297,7 @@ profileConfig = unsafePerformIO $ do
         job <- atomically (readTBQueue queue)
         job `catchAny` \_ -> pure ()
         reportDroppedProfiles `catchAny` \_ -> pure ()
-      pure ProfileConfig {pcDir = dir, pcSampleEvery = sampleEvery, pcMaxFiles = maxFiles, pcSeen = seen, pcStarted = started, pcQueue = queue}
+      pure ProfileConfig {pcDir = dir, pcMode = mode, pcSampleEvery = sampleEvery, pcMaxFiles = maxFiles, pcSeen = seen, pcStarted = started, pcQueue = queue}
 
 -- | A secret that lives only in this process: hashes in the profile cannot be reversed by someone who
 -- only has the files.
@@ -317,15 +338,15 @@ newIOProfilerFromEnv reqId reqUrl logSummary = case profileConfig of
         admission <- IR.atomicModifyIORef' cfg.pcStarted $ \c ->
           if c < cfg.pcMaxFiles then (c + 1, Admit) else if c == cfg.pcMaxFiles then (c + 1, RefuseFirst) else (c, Refuse)
         case admission of
-          Admit -> (Just <$> newIOProfiler cfg.pcQueue cfg.pcDir reqId reqUrl logSummary) `catchAny` \_ -> pure Nothing
+          Admit -> (Just <$> newIOProfiler cfg.pcMode cfg.pcQueue cfg.pcDir reqId reqUrl logSummary) `catchAny` \_ -> pure Nothing
           RefuseFirst -> do
             IO.hPutStrLn IO.stderr ("IO_PROFILE_MAX_FILES=" <> show cfg.pcMaxFiles <> " reached, no more requests are profiled in this process")
             pure Nothing
           Refuse -> pure Nothing
 
 -- | A profiler that will write @<dir>/<requestId>-<random>.jsonl@ through the given queue. No disk access.
-newIOProfiler :: ProfileQueue -> FilePath -> Text -> Text -> (Text -> IO ()) -> IO IOProfiler
-newIOProfiler queue dir reqId reqUrl logSummary = do
+newIOProfiler :: ProfileMode -> ProfileQueue -> FilePath -> Text -> Text -> (Text -> IO ()) -> IO IOProfiler
+newIOProfiler mode queue dir reqId reqUrl logSummary = do
   -- The request id comes from a client header: keep only safe file-name characters. Those are not
   -- unique ("a/b" and "ab" collide, and so do repeated ids), so every profiler also gets a random
   -- suffix; the original id stays in the header line.
@@ -335,6 +356,9 @@ newIOProfiler queue dir reqId reqUrl logSummary = do
   eventsRef <- IR.newIORef (Open [] 0 0)
   totalsRef <- IR.newIORef M.empty
   stateRef <- IR.newIORef (ProfState 0 False False)
+  allocStart <- case mode of
+    IOAndMemory -> Just <$> getAllocationCounter
+    IOOnly -> pure Nothing
   pure
     IOProfiler
       { ipRequestId = reqId,
@@ -345,7 +369,8 @@ newIOProfiler queue dir reqId reqUrl logSummary = do
         ipEvents = eventsRef,
         ipTotals = totalsRef,
         ipState = stateRef,
-        ipLogSummary = logSummary
+        ipLogSummary = logSummary,
+        ipAllocStart = allocStart
       }
 
 -- Recording ------------------------------------------------------------------------------------------
