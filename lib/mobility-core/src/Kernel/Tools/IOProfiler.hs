@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE StrictData #-}
 
@@ -6,7 +7,9 @@
 -- When the environment variable @IO_PROFILE_DIR@ is set (read once, on first use; an empty or blank
 -- value counts as unset), a request gets an 'IOProfiler' that collects one JSON line per recorded
 -- event and writes them to @<dir>/<requestId>-<random>.jsonl@ at the end, so the request never waits
--- on the disk. Events come from two places:
+-- on the disk. @IO_MEMPROFILE_DIR@ instead gives the same file plus the bytes the Haskell code
+-- allocated in every step (see 'allocBytes'). Both are off when unset; if both are set,
+-- @IO_MEMPROFILE_DIR@ wins. Events come from two places:
 --
 --   * shared-kernel's own hooks (Redis, DB, HTTP, Kafka, in-mem cache, timed steps, forks), recorded
 --     through 'Kernel.Types.Logging.withIOProfile';
@@ -54,6 +57,8 @@ module Kernel.Tools.IOProfiler
     mkEvent,
     threadLabel,
     nowMs,
+    allocCounter,
+    allocBetween,
     forkStarted,
     forkFinished,
     markResponded,
@@ -148,16 +153,24 @@ data IOProfEvent = IOProfEvent
     endMs :: Double,
     thread :: Text,
     parentThread :: Maybe Text,
-    ok :: Bool
+    ok :: Bool,
+    -- | Bytes allocated by THIS Haskell thread between the start and end of the event (GHC's per-thread
+    -- allocation counter, 'GHC.Conc.getAllocationCounter'). Inclusive: a step contains the steps nested in
+    -- it, so do not add nested steps up. Only the thread that ran the event is measured: threads the step
+    -- forks or waits for (euler-hs KV+DB reads, forkPeer, raw forkIO) are NOT included. GHC documents the
+    -- counter as accurate to about 4 KB, so a value of a few KB (one Redis GET) is noise. Not memory
+    -- retained, not Redis/Postgres memory. 'Nothing' = not measured.
+    allocBytes :: Maybe Int64
   }
 
--- | Builds an event. Use this (or record syntax), not positional 'IOProfEvent', so that adding a field
--- later is a one-place change. The target is cut to 'maxTargetChars' and copied, so the event does not
--- keep the (possibly huge) text it was cut from alive; the parent thread text is evaluated too (a strict
--- field only evaluates the 'Just', not what is inside it).
+-- | Builds an event with no allocation measurement (set 'allocBytes' with a record update). Use this (or
+-- record syntax), not positional 'IOProfEvent', so that adding a field later is a one-place change. The
+-- target is cut to 'maxTargetChars' and copied, so the event does not keep the (possibly huge) text it
+-- was cut from alive; the parent thread text is evaluated too (a strict field only evaluates the 'Just',
+-- not what is inside it).
 mkEvent :: Text -> Text -> Text -> Text -> Double -> Double -> Text -> Maybe Text -> Bool -> IOProfEvent
 mkEvent l k o t s e th pth isOk =
-  IOProfEvent l k o (T.copy (T.take maxTargetChars t)) s e th (forceMaybe pth) isOk
+  IOProfEvent l k o (T.copy (T.take maxTargetChars t)) s e th (forceMaybe pth) isOk Nothing
   where
     forceMaybe (Just x) = x `seq` Just x
     forceMaybe Nothing = Nothing
@@ -181,6 +194,7 @@ instance A.ToJSON IOProfEvent where
         "ok" A..= e.ok
       ]
         <> maybe [] (\p -> ["parent" A..= p]) e.parentThread
+        <> maybe [] (\b -> ["alloc" A..= b]) e.allocBytes
 
 -- | Wall-clock milliseconds, the same clock euler-hs uses for its events, so events from both line up on
 -- one timeline. A clock step can make a duration negative; durations are clamped at 0 when written.
@@ -398,6 +412,21 @@ recordIOEventWith p lay k start end ev = do
     hasRoom (Open _ n _) = n < maxEventsPerRequest
     hasRoom Closed = False
     addTot (Tot c1 t1) (Tot c2 t2) = Tot (c1 + c2) (t1 + t2)
+
+-- | Reads the current thread's allocation counter, or 'Nothing' when this profiler does not measure
+-- memory (the usual case: no counter is touched, and nothing runs in the monad @m@). The counter starts
+-- at 0 for a new thread and goes DOWN by every byte the thread allocates, so bytes allocated = reading
+-- before - reading after.
+allocCounter :: MonadIO m => IOProfiler -> m (Maybe Int64)
+allocCounter p = case p.ipAllocStart of
+  Just _ -> liftIO (Just <$> getAllocationCounter)
+  Nothing -> pure Nothing
+
+-- | Bytes allocated between two 'allocCounter' readings taken on the same thread. Evaluated, so the
+-- event does not hold on to the two readings.
+allocBetween :: Maybe Int64 -> Maybe Int64 -> Maybe Int64
+allocBetween (Just before) (Just after) = let !bytes = before - after in Just bytes
+allocBetween _ _ = Nothing
 
 -- | The sink handed to euler-hs: turns its physical-call events into profile lines. The caller's
 -- code location (@Module:line@) is the event's @op@; SQL text has its literals removed (they carry the

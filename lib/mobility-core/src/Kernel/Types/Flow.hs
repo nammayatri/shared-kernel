@@ -220,14 +220,17 @@ instance {-# OVERLAPPABLE #-} IOLogging.HasLog r => Log (FlowR r) where
       Nothing -> action
       Just profiler -> do
         t0 <- liftIO IOP.nowMs
+        allocBefore <- IOP.allocCounter profiler -- Nothing, and no IO step, unless IO_MEMPROFILE_DIR is set
         -- Profiling must not break the call it watches: anything that goes wrong while recording (redaction,
         -- hashing) is dropped here. The event is built lazily and only when the profiler has room for it;
         -- 'mkEvent' makes it strict, so it holds the redacted text, not the result, the target or the ThreadId.
-        let record success = liftIO . void . tryAny $ do
-              t1 <- IOP.nowMs
-              tid <- myThreadId
-              IOP.recordIOEventWith profiler "logical" kind t0 t1 $
-                IOP.mkEvent "logical" kind op (IOP.redactTarget kind target) t0 t1 (IOP.threadLabel tid) Nothing success
+        let record success = do
+              allocAfter <- IOP.allocCounter profiler
+              liftIO . void . tryAny $ do
+                t1 <- IOP.nowMs
+                tid <- myThreadId
+                IOP.recordIOEventWith profiler "logical" kind t0 t1 $
+                  (IOP.mkEvent "logical" kind op (IOP.redactTarget kind target) t0 t1 (IOP.threadLabel tid) Nothing success) {IOP.allocBytes = IOP.allocBetween allocBefore allocAfter}
         -- A call that throws is recorded as failed (ok = false), then the exception goes on as before.
         -- 'onException' here is safe-exceptions' (via EulerHS.Prelude), which also runs for asynchronous
         -- exceptions (a killed or timed-out request); 'C.onException' (exceptions) would not, because Flow's

@@ -31,6 +31,7 @@ ioProfilerTests =
       stripSqlLiteralsTests,
       chooseProfileDirTests,
       chooseProfileTests,
+      memoryTests,
       eventTests,
       writerTests,
       prepareProfileDirTests
@@ -138,6 +139,16 @@ chooseProfileTests =
     chooseProfile (Just "") (Just "/a") @?= Just ("/a", IOOnly)
     chooseProfile (Just "  ") (Just " ") @?= Nothing
     chooseProfile Nothing Nothing @?= Nothing
+
+memoryTests :: TestTree
+memoryTests =
+  testGroup
+    "memory profile"
+    [ testCase "allocBetween: counter before minus counter after; Nothing when not measured" $ do
+        allocBetween (Just (-100)) (Just (-1100)) @?= Just 1000
+        allocBetween Nothing (Just 1) @?= Nothing
+        allocBetween (Just 1) Nothing @?= Nothing
+    ]
 
 -- Events and the writer ------------------------------------------------------------------------------
 
