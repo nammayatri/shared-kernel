@@ -74,6 +74,7 @@ instance ClickhouseValue Meters where
   fromClickhouseValue = parseAsStringOrNumber @Meters
 
 instance ClickhouseValue DbHash where
+  toClickhouseValue = String . clickhouseUnescape . show . unDbHash
   fromClickhouseValue (String str) = pure . DbHash . TE.encodeUtf8 . T.pack $ str
   fromClickhouseValue (Number _) = fail "Unexpected Number"
   fromClickhouseValue Null = fail "Unexpected Null"
@@ -179,4 +180,45 @@ valToString (Number num)
 valToString Null = "null"
 
 addQuotes :: String -> String
-addQuotes rq = "'" <> rq <> "'"
+addQuotes rq = "'" <> Kernel.Prelude.concatMap escape rq <> "'"
+  where
+    escape '\\' = "\\\\"
+    escape '\'' = "\\'"
+    escape '\n' = "\\n"
+    escape '\r' = "\\r"
+    escape '\t' = "\\t"
+    escape c = [c]
+
+clickhouseUnescape :: String -> String
+clickhouseUnescape = go
+  where
+    go [] = []
+    go ('\\' : 'n' : xs) = '\n' : go xs
+    go ('\\' : 'b' : xs) = '\b' : go xs
+    go ('\\' : 't' : xs) = '\t' : go xs
+    go ('\\' : 'r' : xs) = '\r' : go xs
+    go ('\\' : '0' : xs) = '\0' : go xs
+    go ('\\' : 'a' : xs) = '\a' : go xs
+    go ('\\' : 'v' : xs) = '\v' : go xs
+    go ('\\' : 'f' : xs) = '\f' : go xs
+    go ('\\' : '\\' : xs) = '\\' : go xs
+    go ('\\' : '\'' : xs) = '\'' : go xs
+    go ('\\' : '"' : xs) = '"' : go xs
+    go ('\\' : 'N' : xs) = go xs
+    go ('\\' : 'x' : a : b : xs)
+      | Just c <- hexByte a b = c : go xs
+    go ('\\' : c : xs) = '\\' : c : go xs
+    go (c : xs) = c : go xs
+
+hexByte :: Char -> Char -> Maybe Char
+hexByte a b = do
+  hi <- hexDigit a
+  lo <- hexDigit b
+  pure $ toEnum (hi * 16 + lo)
+
+hexDigit :: Char -> Maybe Int
+hexDigit c
+  | c >= '0' && c <= '9' = Just (fromEnum c - fromEnum '0')
+  | c >= 'a' && c <= 'f' = Just (fromEnum c - fromEnum 'a' + 10)
+  | c >= 'A' && c <= 'F' = Just (fromEnum c - fromEnum 'A' + 10)
+  | otherwise = Nothing

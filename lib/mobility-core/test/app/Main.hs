@@ -16,6 +16,7 @@ module Main where
 
 import APIExceptions
 import Centesimal
+import ClickhouseValueTests (clickhouseValueTests)
 import ComputeIntersectionTests
 import DistanceCalculation
 import EulerHS.Prelude
@@ -52,6 +53,7 @@ specs = do
           hdfcCbxMappingTests,
           computeIntersectionTests,
           centesimalTests,
+          clickhouseValueTests,
           signatureAuthTests,
           httpExceptionTests,
           slidingWindowLimiterTests,

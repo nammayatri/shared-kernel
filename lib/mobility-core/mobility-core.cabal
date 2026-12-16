@@ -1053,6 +1053,7 @@ test-suite mobility-core-tests
   other-modules:
       APIExceptions
       Centesimal
+      ClickhouseValueTests
       ComputeIntersectionTests
       DistanceCalculation
       HdfcCbxMapping
