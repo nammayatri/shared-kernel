@@ -403,4 +403,7 @@ profileFork tag =
               IOP.mkEvent "meta" "fork" "start" tag now now (IOP.threadLabel tid) (Just parentLabel) True
             child
         )
-          `C.finally` liftIO (IOP.forkFinished profiler)
+          -- the fork's allocation line must be recorded before 'forkFinished', which may hand the profile to the
+          -- writer; the inner 'finally' still runs 'forkFinished' if recording that line fails or is interrupted,
+          -- so the fork count is always released and the profile still gets written
+          `C.finally` liftIO (IOP.recordForkEnd profiler tag `C.finally` IOP.forkFinished profiler)

@@ -147,7 +147,24 @@ memoryTests =
     [ testCase "allocBetween: counter before minus counter after; Nothing when not measured" $ do
         allocBetween (Just (-100)) (Just (-1100)) @?= Just 1000
         allocBetween Nothing (Just 1) @?= Nothing
-        allocBetween (Just 1) Nothing @?= Nothing
+        allocBetween (Just 1) Nothing @?= Nothing,
+      testCase "IO_PROFILE_DIR profiles never read an allocation counter" $
+        withProfilerMode IOOnly $ \p queue dir _ -> do
+          allocCounter p >>= \c -> c @?= Nothing
+          recordForkEnd p "tag"
+          markResponded p
+          runNextJob queue
+          content <- readProfile dir
+          assertBool ("alloc line in an IO-only profile: " <> T.unpack content) (not ("\"alloc\"" `T.isInfixOf` content)),
+      testCase "IO_MEMPROFILE_DIR profiles get a request-end and a fork-end line with bytes" $
+        withProfilerMode IOAndMemory $ \p queue dir _ -> do
+          recordForkEnd p "my-fork"
+          markResponded p
+          runNextJob queue
+          content <- readProfile dir
+          assertBool ("request-end missing: " <> T.unpack content) ("\"op\":\"request-end\"" `T.isInfixOf` content)
+          assertBool ("fork-end missing: " <> T.unpack content) ("\"op\":\"fork-end\"" `T.isInfixOf` content && "\"target\":\"my-fork\"" `T.isInfixOf` content)
+          assertBool ("alloc bytes missing: " <> T.unpack content) ("\"alloc\":" `T.isInfixOf` content)
     ]
 
 -- Events and the writer ------------------------------------------------------------------------------
@@ -216,6 +233,12 @@ withProfilerMode mode act = withTempDir $ \dir -> do
   summary <- newIORef ""
   p <- newIOProfiler mode queue dir "req/1" "/some/url" (writeIORef summary)
   act p queue dir summary
+
+-- | The text of the one profile file in the directory.
+readProfile :: FilePath -> IO Text
+readProfile dir = do
+  files <- listDirectory dir
+  TE.decodeUtf8 <$> BS.readFile (dir <> "/" <> fromMaybe "" (listToMaybe files))
 
 withTempDir :: (FilePath -> IO a) -> IO a
 withTempDir act = do

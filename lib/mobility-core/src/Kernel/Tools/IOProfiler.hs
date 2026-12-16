@@ -61,6 +61,7 @@ module Kernel.Tools.IOProfiler
     allocBetween,
     forkStarted,
     forkFinished,
+    recordForkEnd,
     markResponded,
     redactKey,
     redactPath,
@@ -70,7 +71,7 @@ module Kernel.Tools.IOProfiler
   )
 where
 
-import Control.Concurrent (ThreadId, forkIOWithUnmask)
+import Control.Concurrent (ThreadId, forkIOWithUnmask, myThreadId)
 import Control.Concurrent.STM (atomically, isFullTBQueue, newTBQueueIO, readTBQueue, writeTBQueue)
 import Control.Concurrent.STM.TBQueue (TBQueue)
 import Control.Exception (evaluate)
@@ -359,6 +360,8 @@ newIOProfilerFromEnv reqId reqUrl logSummary = case profileConfig of
           Refuse -> pure Nothing
 
 -- | A profiler that will write @<dir>/<requestId>-<random>.jsonl@ through the given queue. No disk access.
+-- Must be called on the thread that serves the request: its allocation counter is the baseline of the
+-- @request-end@ line.
 newIOProfiler :: ProfileMode -> ProfileQueue -> FilePath -> Text -> Text -> (Text -> IO ()) -> IO IOProfiler
 newIOProfiler mode queue dir reqId reqUrl logSummary = do
   -- The request id comes from a client header: keep only safe file-name characters. Those are not
@@ -578,11 +581,26 @@ forkFinished p = safely $ do
   IR.atomicModifyIORef' p.ipState $ \s -> (s {psActiveForks = s.psActiveForks - 1}, ())
   finishIfDone p
 
--- | Call once the response is out (from a cleanup that runs even if the request failed). Only atomic
--- updates and a queue write: it never blocks and never throws. The timer thread is started outside the
--- caller's mask, so it can be killed.
+-- | Call as the last thing a forked thread does, on that thread and BEFORE 'forkFinished' (which may
+-- hand the profile to the writer, after which later lines are ignored). Records ONE line for the forked
+-- thread: everything that thread allocated from the moment it started (its counter starts at 0),
+-- including the fork bookkeeping. Does not include threads it forked itself: a thread started with
+-- 'forkPeer' is not in this number but writes its own line ('profileFork' wraps it), while forks started
+-- straight with euler-hs 'L.fork' / 'L.awaitableFork' (the KV connector does this for every KV+DB read)
+-- write no such line. Does nothing unless this profiler measures memory.
+recordForkEnd :: IOProfiler -> Text -> IO ()
+recordForkEnd p tag = recordAllocLine p "fork-end" tag (\_ counter -> negate counter)
+
+-- | Call once the response is out (from a cleanup that runs even if the request failed), on the thread
+-- that created the profiler. Only atomic updates and a queue write: it never blocks and never throws. The
+-- timer thread is started outside the caller's mask, so it can be killed.
+-- When measuring memory it first records the @request-end@ line: the allocation of the request thread
+-- only, from profiler creation until now. The whole request is NOT this number: add the @fork-end@ lines,
+-- and remember that the euler-hs KV connector threads and raw 'forkIO' threads are in neither. The line
+-- must come before 'finishIfDone', which can hand the profile to the writer.
 markResponded :: IOProfiler -> IO ()
 markResponded p = safely $ do
+  recordAllocLine p "request-end" "" (-)
   IR.atomicModifyIORef' p.ipState $ \s -> (s {psResponded = True}, ())
   finishIfDone p
   -- Forks still running: finish anyway after 'forkWaitMicros'. Does nothing if they finish first.
@@ -591,6 +609,15 @@ markResponded p = safely $ do
     void $
       forkIOWithUnmask $ \unmask ->
         unmask (threadDelay forkWaitMicros >> finishAfterWait p) `catchAny` \_ -> pure ()
+
+-- | Records one @meta/alloc/<op>@ line on the current thread, its bytes computed from 'ipAllocStart'
+-- and the thread's allocation counter read now. Does nothing unless this profiler measures memory.
+recordAllocLine :: IOProfiler -> Text -> Text -> (Int64 -> Int64 -> Int64) -> IO ()
+recordAllocLine p alloc tag bytes = whenJust p.ipAllocStart $ \allocStart -> do
+  counter <- getAllocationCounter
+  tid <- myThreadId
+  now <- nowMs
+  recordIOEvent p (mkEvent "meta" "alloc" alloc tag now now (threadLabel tid) Nothing True) {allocBytes = Just $! bytes allocStart counter}
 
 -- | Closes the profile exactly once (one atomic state change), when the response has been sent and no
 -- forked thread is still running.
