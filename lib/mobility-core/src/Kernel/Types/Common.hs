@@ -105,7 +105,9 @@ defaultTableData =
 
 data KvCloudConfig = KvCloudConfig
   { kvCloudFallbackClouds :: Maybe [Text],
-    kvMultiCloudReadClouds :: Maybe [Text]
+    kvMultiCloudReadClouds :: Maybe [Text],
+    kvTransactionalTables :: Maybe [Text],
+    kvForceBothCloudsTables :: Maybe [Text]
   }
   deriving (Generic, Show, ToJSON, FromJSON)
 
