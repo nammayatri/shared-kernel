@@ -386,7 +386,7 @@ carryForkLocalOptions = do
 profileFork :: HasField "loggerEnv" r IOLogging.LoggerEnv => Text -> FlowR r (FlowR r a -> FlowR r a)
 profileFork tag =
   asks (.loggerEnv.ioProfiler) >>= \case
-    Nothing -> pure id
+    Nothing -> pure (\action -> action)
     Just profiler -> do
       parentTid <- liftIO myThreadId
       let !parentLabel = IOP.threadLabel parentTid

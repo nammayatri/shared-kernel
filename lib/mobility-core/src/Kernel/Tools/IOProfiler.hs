@@ -15,8 +15,9 @@
 --
 -- Safety rules (the profiler must never hurt the service it observes):
 --
---   * Redis keys, DB where-values and SQL literals are never written as they are (they carry auth
---     tokens, ids, phone numbers): see 'redactKey', 'redactWhere', 'stripSqlLiterals'.
+--   * Redis keys, DB where-values, SQL literals and URL path segments are never written as they are
+--     (they carry auth tokens, ids, phone numbers): see 'redactKey', 'redactWhere', 'stripSqlLiterals',
+--     'redactPath'.
 --   * Files are created with mode 0600 and never overwritten; the directory is created with mode 0700
 --     and an existing group- or world-writable directory is refused.
 --   * Optional sampling (@IO_PROFILE_SAMPLE_EVERY@=N: one request in N, default 1 = all) and a cap on
@@ -27,7 +28,8 @@
 --   * No disk access on the request thread: one background writer thread drains a bounded queue of
 --     'queueSize' profiles (about 80 MB at the cap, worst case). A full queue drops the profile (the
 --     summary line says @written:false@); the request never waits for it.
---   * Once a profile has been handed to the writer, later events are ignored (no memory is kept for them).
+--   * The events are taken at the moment the profile is handed to the writer (or dropped because the queue
+--     is full); later events are ignored, so no memory is kept for them while the profile waits.
 --
 -- The profile is handed to the writer, and one @IO_PROFILE@ summary line is logged, once the response
 -- has been sent and every forked thread of the request has finished, or 'forkWaitMicros' after the
@@ -51,6 +53,7 @@ module Kernel.Tools.IOProfiler
     forkFinished,
     markResponded,
     redactKey,
+    redactPath,
     redactTarget,
     redactWhere,
     stripSqlLiterals,
@@ -135,11 +138,12 @@ data IOProfEvent = IOProfEvent
   }
 
 -- | Builds an event. Use this (or record syntax), not positional 'IOProfEvent', so that adding a field
--- later is a one-place change. The target is cut to 'maxTargetChars'; the parent thread text is
--- evaluated too (a strict field only evaluates the 'Just', not what is inside it).
+-- later is a one-place change. The target is cut to 'maxTargetChars' and copied, so the event does not
+-- keep the (possibly huge) text it was cut from alive; the parent thread text is evaluated too (a strict
+-- field only evaluates the 'Just', not what is inside it).
 mkEvent :: Text -> Text -> Text -> Text -> Double -> Double -> Text -> Maybe Text -> Bool -> IOProfEvent
 mkEvent l k o t s e th pth isOk =
-  IOProfEvent l k o (T.take maxTargetChars t) s e th (forceMaybe pth) isOk
+  IOProfEvent l k o (T.copy (T.take maxTargetChars t)) s e th (forceMaybe pth) isOk
   where
     forceMaybe (Just x) = x `seq` Just x
     forceMaybe Nothing = Nothing
@@ -158,13 +162,14 @@ instance A.ToJSON IOProfEvent where
         "target" A..= e.target,
         "start" A..= e.startMs,
         "end" A..= e.endMs,
-        "ms" A..= (e.endMs - e.startMs),
+        "ms" A..= max 0 (e.endMs - e.startMs),
         "thread" A..= e.thread,
         "ok" A..= e.ok
       ]
         <> maybe [] (\p -> ["parent" A..= p]) e.parentThread
 
--- | Wall-clock milliseconds, the same clock euler-hs uses for its events.
+-- | Wall-clock milliseconds, the same clock euler-hs uses for its events, so events from both line up on
+-- one timeline. A clock step can make a duration negative; durations are clamped at 0 when written.
 nowMs :: IO Double
 nowMs = (\t -> realToFrac t * 1000) <$> getPOSIXTime
 
@@ -181,6 +186,12 @@ queueSize = 16
 
 maxTargetChars :: Int
 maxTargetChars = 512
+
+-- | How much of a SQL statement is scanned for literals. A bulk insert can be megabytes; scanning all of
+-- it on the request thread would cost more than the query it describes. The event keeps only
+-- 'maxTargetChars' of the result anyway.
+maxSqlScanChars :: Int
+maxSqlScanChars = 4096
 
 -- | A where clause is cut to this many @(column, value)@ groups.
 maxWhereGroups :: Int
@@ -245,9 +256,10 @@ profileConfig = unsafePerformIO $ do
   mbDir <- chooseProfileDir <$> lookupEnv "IO_PROFILE_DIR"
   case mbDir of
     Nothing -> pure Nothing
-    Just dir -> (Just <$> start dir) `catchAny` \e -> do
-      IO.hPutStrLn IO.stderr ("IO_PROFILE_DIR=" <> dir <> " is ignored, profiling is off: " <> show e)
-      pure Nothing
+    Just dir ->
+      (Just <$> start dir) `catchAny` \e -> do
+        IO.hPutStrLn IO.stderr ("IO_PROFILE_DIR=" <> dir <> " is ignored, profiling is off: " <> show e)
+        pure Nothing
   where
     start dir = do
       prepareProfileDir dir
@@ -306,7 +318,7 @@ newIOProfiler queue dir reqId reqUrl logSummary = do
   pure
     IOProfiler
       { ipRequestId = reqId,
-        ipUrl = reqUrl,
+        ipUrl = redactPath reqUrl,
         ipFilePath = dir <> "/" <> (if null safeName then "unknown" else safeName) <> "-" <> suffix <> ".jsonl",
         ipStartedAt = startedAt,
         ipQueue = queue,
@@ -336,7 +348,7 @@ recordIOEventWith p lay k start end ev = do
       Just e | n < maxEventsPerRequest -> (Open (e : evs) (n + 1) d, True)
       _ -> (Open evs n (d + 1), True)
   when counted . IR.atomicModifyIORef' p.ipTotals $ \m ->
-    (M.insertWith addTot (lay <> "/" <> k) (Tot 1 (end - start)) m, ())
+    (M.insertWith addTot (lay <> "/" <> k) (Tot 1 (max 0 (end - start))) m, ())
   where
     hasRoom (Open _ n _) = n < maxEventsPerRequest
     hasRoom Closed = False
@@ -344,11 +356,13 @@ recordIOEventWith p lay k start end ev = do
 
 -- | The sink handed to euler-hs: turns its physical-call events into profile lines. The caller's
 -- code location (@Module:line@) is the event's @op@; SQL text has its literals removed (they carry the
--- values of the query).
+-- values of the query). The text is cut first ('maxSqlScanChars'), then stripped: the cost on the
+-- request thread does not grow with the size of the statement. A literal cut in the middle is never
+-- closed, so it is dropped with the rest of the text.
 profilerSink :: IOProfiler -> EIOP.IOProfileSink
 profilerSink p = EIOP.IOProfileSink $ \e ->
   let (kindText, targetText) = case e.ioKind of
-        EIOP.SqlCall -> ("sql", stripSqlLiterals e.ioTarget)
+        EIOP.SqlCall -> ("sql", stripSqlLiterals (T.take maxSqlScanChars e.ioTarget))
         EIOP.KvRedisCall -> ("kvredis", e.ioTarget)
    in recordIOEventWith p "physical" kindText e.ioStartMs e.ioEndMs $
         mkEvent "physical" kindText e.ioCaller targetText e.ioStartMs e.ioEndMs e.ioThread Nothing e.ioOk
@@ -361,25 +375,45 @@ redactValue :: Text -> Text
 redactValue v =
   "#" <> T.take 10 (TE.decodeUtf8 (convertToBase Base16 (HMAC.hmacGetDigest (HMAC.hmac profileSalt (TE.encodeUtf8 v) :: HMAC.HMAC SHA256))))
 
--- | A Redis or in-memory cache key without its dynamic parts. Only the first two @:@-separated segments
--- can stay, and only when they look like code constants (letters, @_@ and @-@, at most 40 characters:
--- @rider-platform@, @authTokenCacheKey@); every later segment (an id, a token, a phone) becomes a keyed
--- hash. A first or second segment that mixes in other characters keeps only the part of its letters that
--- ends in @-@ or @_@ (@driver-location-3f2c@ keeps @driver-location-@) and hashes the rest. A dynamic
--- value made only of letters in the first two positions would stay, so keys should keep such values
--- after the second segment.
+-- | A Redis or in-memory cache key without its dynamic parts. A segment stays only when it looks like a
+-- code constant: letters, @_@ and @-@, at most 40 characters (@rider-platform@, @authTokenCacheKey@),
+-- and only in the first two positions. Everything else becomes a keyed hash: every segment from the
+-- third on, and the last segment of any key that has a @:@ (it is the dynamic part: an id, a token, a
+-- phone, even when it happens to be all letters). A first segment that mixes in other characters keeps
+-- only the part of its letters that ends in @-@ or @_@ (@driver-location-3f2c@ keeps @driver-location-@)
+-- and hashes the rest; a mixed second segment is hashed whole (a token such as @abcd-ef12-...@ must not
+-- leave its first characters in the file).
 redactKey :: Text -> Text
-redactKey = T.intercalate ":" . zipWith seg [0 :: Int ..] . T.splitOn ":"
+redactKey k = T.intercalate ":" (zipWith seg [0 :: Int ..] segs)
   where
+    segs = T.splitOn ":" k
+    lastIx = length segs - 1
     seg i s
       | T.null s = s
-      | i >= 2 = redactValue s
-      | T.length s <= maxConstantChars && T.all isConstantChar s = s
-      | otherwise =
-          let kept = T.take maxConstantChars . T.dropWhileEnd (\c -> c /= '-' && c /= '_') $ T.takeWhile isConstantChar s
-           in kept <> redactValue (T.drop (T.length kept) s)
+      | i >= 2 || (i == lastIx && lastIx > 0) = redactValue s
+      | isConstant s = s
+      | i == 0 =
+        let kept = T.take maxConstantChars . T.dropWhileEnd (\c -> c /= '-' && c /= '_') $ T.takeWhile isConstantChar s
+         in kept <> redactValue (T.drop (T.length kept) s)
+      | otherwise = redactValue s
+    isConstant s = T.length s <= maxConstantChars && T.all isConstantChar s
     isConstantChar c = isAlpha c || c == '_' || c == '-'
     maxConstantChars = 40
+
+-- | A URL path where only route words stay. The application normally passes the route template
+-- (@/ui/driver/:driverId/location@), whose captures are @:name@ and stay; for a request no route matches,
+-- the path is the raw one, and a segment that is not a route word (letters, @_@, @-@, at most two
+-- trailing digits as in @v2@; at most 40 characters) is replaced by @:id@. This hides ids, tokens and
+-- any secret written in the path.
+redactPath :: Text -> Text
+redactPath = T.intercalate "/" . map seg . T.splitOn "/"
+  where
+    seg s
+      | T.null s || ":" `T.isPrefixOf` s || isRouteWord s = s
+      | otherwise = ":id"
+    isRouteWord s =
+      let (word, digits) = T.span (\c -> isAlpha c || c == '_' || c == '-') s
+       in not (T.null word) && T.length s <= 40 && T.length digits <= 2 && T.all isDigit digits
 
 -- | The text recorded for a hook's target: keys are redacted, anything else is passed on as it is.
 redactTarget :: Text -> Text -> Text
@@ -416,10 +450,10 @@ stripSqlLiterals = T.pack . go . T.unpack
       _ -> '$' : go cs
     go cs@(c : _)
       | isIdentStart c =
-          let (word, rest) = span isIdentChar cs
-           in case rest of
-                ('\'' : rest') | word == "E" || word == "e" -> '?' : go (skipQuoted True rest')
-                _ -> word <> go rest
+        let (word, rest) = span isIdentChar cs
+         in case rest of
+              ('\'' : rest') | word == "E" || word == "e" -> '?' : go (skipQuoted True rest')
+              _ -> word <> go rest
       | isDigit c = '?' : go (dropWhile (\x -> isAlphaNum x || x == '.' || x == '_') cs)
     go (c : cs) = c : go cs
 
@@ -479,8 +513,10 @@ markResponded p = safely $ do
   finishIfDone p
   -- Forks still running: finish anyway after 'forkWaitMicros'. Does nothing if they finish first.
   forksLeft <- psActiveForks <$> IR.readIORef p.ipState
-  when (forksLeft > 0) . void . forkIOWithUnmask $ \unmask ->
-    unmask (threadDelay forkWaitMicros >> finishAfterWait p) `catchAny` \_ -> pure ()
+  when (forksLeft > 0) $
+    void $
+      forkIOWithUnmask $ \unmask ->
+        unmask (threadDelay forkWaitMicros >> finishAfterWait p) `catchAny` \_ -> pure ()
 
 -- | Closes the profile exactly once (one atomic state change), when the response has been sent and no
 -- forked thread is still running.
@@ -505,22 +541,22 @@ finishAfterWait p = do
     recordIOEvent p $ mkEvent "meta" "timeout" "close" (show forksLeft <> " forks still running") now now "" Nothing False
     hand p
 
--- | Hands the finished profile to the writer thread. One STM transaction checks the queue and writes to
--- it, so it never blocks. If the queue is full the profile is dropped and the summary says so.
+-- | Takes the events (later ones are ignored from now on) and hands them to the writer thread. One STM
+-- transaction checks the queue and writes to it, so it never blocks. If the queue is full the profile is
+-- dropped, with no disk access on this thread, and the summary says so.
 hand :: IOProfiler -> IO ()
 hand p = do
+  evs <- IR.atomicModifyIORef' p.ipEvents (Closed,)
   queued <- atomically $ do
     full <- isFullTBQueue p.ipQueue
-    if full then pure False else writeTBQueue p.ipQueue (writeEventsAndSummary True p) >> pure True
-  unless queued $ writeEventsAndSummary False p
+    if full then pure False else writeTBQueue p.ipQueue (writeEventsAndSummary True p evs) >> pure True
+  unless queued $ writeEventsAndSummary False p evs
 
--- | Takes the events (later ones are ignored), writes them to a new 0600 file when @doWrite@ is set, and
--- logs the summary. A failing write (full disk, ...) must not reach the application: the events are
--- dropped and the summary says so. Only synchronous exceptions are caught ('catchAny' rethrows
+-- | Writes the events to a new 0600 file when @doWrite@ is set, and logs the summary. A failing write
+-- (full disk, ...) must not reach the application: the events are dropped and the summary says so. Only synchronous exceptions are caught ('catchAny' rethrows
 -- asynchronous ones).
-writeEventsAndSummary :: Bool -> IOProfiler -> IO ()
-writeEventsAndSummary doWrite p = do
-  evs <- IR.atomicModifyIORef' p.ipEvents (Closed,)
+writeEventsAndSummary :: Bool -> IOProfiler -> Events -> IO ()
+writeEventsAndSummary doWrite p evs = do
   let (events, dropped) = case evs of
         Open es _ d -> (reverse es, d)
         Closed -> ([], 0)
