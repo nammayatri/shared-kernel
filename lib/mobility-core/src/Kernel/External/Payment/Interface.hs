@@ -18,6 +18,7 @@ module Kernel.External.Payment.Interface
 where
 
 import qualified Data.Aeson as A
+import Data.Ratio ((%))
 import qualified Kernel.External.Payment.Interface.Juspay as Juspay
 import qualified Kernel.External.Payment.Interface.PaytmEDC as PaytmEDC
 import qualified Kernel.External.Payment.Interface.Stripe as Stripe
@@ -30,6 +31,24 @@ import Kernel.Prelude
 import Kernel.Tools.Metrics.CoreMetrics (CoreMetrics)
 import Kernel.Types.Error
 import Kernel.Utils.Common
+
+minimumChargeAmount :: PaymentService -> Currency -> HighPrecMoney
+minimumChargeAmount service currency = case service of
+  Stripe -> stripeMinimum
+  StripeTest -> stripeMinimum
+  Juspay -> smallestUnit
+  AAJuspay -> smallestUnit
+  PaytmEDC -> smallestUnit
+  where
+    smallestUnit = HighPrecMoney (1 % (10 ^ getAccuracy currency))
+    stripeMinimum = case currency of
+      INR -> 0.5
+      USD -> 0.5
+      EUR -> 0.5
+      JOD -> smallestUnit
+
+isChargeableAmount :: PaymentService -> Currency -> HighPrecMoney -> Bool
+isChargeableAmount service currency amount = roundAmountByCurrency currency amount >= minimumChargeAmount service currency
 
 createOrder ::
   ( EncFlow m r,

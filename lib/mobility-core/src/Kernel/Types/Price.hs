@@ -14,12 +14,22 @@
 {-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE TemplateHaskell #-}
+{-# LANGUAGE ConstraintKinds #-}
+{-# LANGUAGE UndecidableInstances #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
 {-# OPTIONS_GHC -Wwarn=identities #-}
 
 module Kernel.Types.Price where
 
+import Control.Lens (over)
 import Data.Aeson
+import Data.Generics.Product.Types (ChGeneric, Children, HasTypesUsing, typesUsing)
+import Data.Fixed (Fixed)
+import Data.HashMap.Strict (HashMap)
+import Data.Map.Strict (Map)
+import Data.Ratio (Ratio)
+import Data.Scientific (Scientific)
+import Data.Time (Day, DiffTime, TimeZone)
 import Data.OpenApi hiding (value)
 import Database.Beam
 import qualified Database.Beam as B
@@ -180,16 +190,11 @@ instance ToJSON PriceAPIEntity where
         "currency" .= currency
       ]
 
-roundAmountByCurrency :: Currency -> HighPrecMoney -> HighPrecMoney
-roundAmountByCurrency EUR amount = roundHighPrecMoney @HighPrecMoney (getAccuracy EUR) amount
-roundAmountByCurrency JOD amount = roundHighPrecMoney @HighPrecMoney (getAccuracy JOD) amount
-roundAmountByCurrency _ amount = amount -- for backward compatibility
-
 mkPriceAPIEntity :: Price -> PriceAPIEntity
 mkPriceAPIEntity Price {..} = PriceAPIEntity {..}
 
 mkRoundedPriceAPIEntity :: Price -> PriceAPIEntity
-mkRoundedPriceAPIEntity p = PriceAPIEntity (roundAmountByCurrency' p.currency p.amount) p.currency
+mkRoundedPriceAPIEntity p = PriceAPIEntity (roundAmountByCurrency p.currency p.amount) p.currency
 
 withCurrencyChecking ::
   (MonadThrow m, Log m) =>
@@ -263,16 +268,34 @@ getAccuracy USD = 2
 getAccuracy EUR = 2
 getAccuracy JOD = 3
 
-getDisplayAccuracy :: Currency -> Int
-getDisplayAccuracy currency = max 2 (getAccuracy currency)
+roundAmountByCurrency :: Currency -> HighPrecMoney -> HighPrecMoney
+roundAmountByCurrency currency amount = roundHighPrecMoney @HighPrecMoney (getAccuracy currency) amount
 
-roundAmountByCurrency' :: Currency -> HighPrecMoney -> HighPrecMoney
-roundAmountByCurrency' currency amount = roundHighPrecMoney @HighPrecMoney (getAccuracy currency) amount
+data ChPrice
 
-showPriceWithRoundingWithoutCurrency :: Price -> Text
-showPriceWithRoundingWithoutCurrency price = case getAccuracy price.currency of
-  0 -> KP.show @Text @Integer (round price.amount)
-  accuracy -> KP.show @Text @Double (roundHighPrecMoney @Double accuracy price.amount)
+type instance Children ChPrice a = PriceChildren a
+
+type family PriceChildren a where
+  PriceChildren UTCTime = '[]
+  PriceChildren Day = '[]
+  PriceChildren TimeOfDay = '[]
+  PriceChildren LocalTime = '[]
+  PriceChildren TimeZone = '[]
+  PriceChildren DiffTime = '[]
+  PriceChildren NominalDiffTime = '[]
+  PriceChildren Scientific = '[]
+  PriceChildren (Fixed e) = '[]
+  PriceChildren (Ratio a) = '[]
+  PriceChildren Value = '[]
+  PriceChildren Text = '[]
+  PriceChildren (HashMap k v) = '[]
+  PriceChildren (Map k v) = '[]
+  PriceChildren a = Children ChGeneric a
+
+type HasPriceFields s = HasTypesUsing ChPrice s s HighPrecMoney HighPrecMoney
+
+roundPriceByCurrency :: HasPriceFields s => Currency -> s -> s
+roundPriceByCurrency currency = over (typesUsing @ChPrice @HighPrecMoney) (roundAmountByCurrency currency)
 
 roundHighPrecMoney :: forall a. Fractional a => Int -> HighPrecMoney -> a
 roundHighPrecMoney accuracy amount =
