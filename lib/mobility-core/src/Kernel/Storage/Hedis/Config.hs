@@ -68,7 +68,8 @@ data HedisCloudCfg = HedisCloudCfg
 
 data HedisEnv = HedisEnv
   { hedisConnection :: Redis.Connection,
-    keyModifier :: KeyModifierFunc
+    keyModifier :: KeyModifierFunc,
+    isMigrationSecondary :: Bool
   }
   deriving (Generic)
 
@@ -94,7 +95,8 @@ connectHedisCluster cfg keyModifier = do
   return $
     HedisEnv
       { hedisConnection = conn,
-        keyModifier = keyModifier
+        keyModifier = keyModifier,
+        isMigrationSecondary = False
       }
   where
     connectInfo :: Redis.ConnectInfo
@@ -150,7 +152,8 @@ connectHedis cfg keyModifier = do
   return $
     HedisEnv
       { hedisConnection = conn,
-        keyModifier = keyModifier
+        keyModifier = keyModifier,
+        isMigrationSecondary = False
       }
   where
     connectInfo :: Redis.ConnectInfo
@@ -164,6 +167,11 @@ connectHedis cfg keyModifier = do
           Redis.connectMaxIdleTime = cfg.connectMaxIdleTime,
           Redis.connectTimeout = cfg.connectTimeout
         }
+
+connectHedisMigrationSecondary :: Bool -> HedisCfg -> KeyModifierFunc -> IO HedisEnv
+connectHedisMigrationSecondary migrating cfg keyModifier
+  | migrating = (\env -> env {isMigrationSecondary = True}) <$> connectHedisCluster cfg keyModifier
+  | otherwise = connectHedis cfg keyModifier
 
 disconnectHedis :: HedisEnv -> IO ()
 disconnectHedis HedisEnv {..} =

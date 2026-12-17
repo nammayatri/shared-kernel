@@ -429,6 +429,170 @@ runHedis' action = do
   eithRes <- runHedisEither' action
   Error.fromEitherM (HedisReplyError . show) eithRes
 
+isDualWriteActive :: (HedisFlow m env) => m Bool
+isDualWriteActive = asks (.hedisEnv.isMigrationSecondary)
+
+withPrimaryRedisOnly :: (HedisFlow m env) => m a -> m a
+withPrimaryRedisOnly = local (\env -> env & field' @"hedisEnv" . field' @"isMigrationSecondary" .~ False)
+
+withSecondaryRedisOnly :: (HedisFlow m env) => m a -> m a
+withSecondaryRedisOnly =
+  local
+    ( \env ->
+        let secondaryEnv = env.hedisEnv & field' @"isMigrationSecondary" .~ False
+         in env & field' @"hedisEnv" .~ secondaryEnv & field' @"hedisClusterEnv" .~ secondaryEnv
+    )
+
+inRedisStore :: (HedisFlow m env) => Bool -> m a -> m a
+inRedisStore onSecondary = if onSecondary then withSecondaryRedisOnly else withPrimaryRedisOnly
+
+logMigrationError :: (HedisFlow m env) => Text -> Text -> m ()
+logMigrationError opName msg = withLogTag "REDIS_MIGRATION" $ logTagError opName msg
+
+migrationForkTag :: Text
+migrationForkTag = "redisMigrationSecondary"
+
+onSecondaryConcurrently :: (HedisFlow m env, TryException m) => Text -> m a -> m (m (Either Text a))
+onSecondaryConcurrently opName action = do
+  awaitRes <- forkPeer migrationForkTag (withTryCatch opName (withSecondaryRedisOnly action))
+  pure $
+    awaitRes <&> \case
+      Left err -> Left err
+      Right (Left err) -> Left (show err)
+      Right (Right res) -> Right res
+
+dualWrite :: (HedisFlow m env, TryException m) => Text -> m a -> m a
+dualWrite opName action = do
+  active <- isDualWriteActive
+  if not active
+    then action
+    else do
+      awaitSecondary <- onSecondaryConcurrently opName action
+      primaryRes <- withTryCatch opName (withPrimaryRedisOnly action)
+      secondaryRes <- awaitSecondary
+      whenLeft secondaryRes $ \err -> logMigrationError opName $ "Secondary write failed: " <> err
+      either throwIO pure primaryRes
+
+dualWriteOnKey :: (HedisFlow m env, TryException m) => Text -> Text -> m a -> m a
+dualWriteOnKey opName key action = do
+  active <- isDualWriteActive
+  when active $ syncKeyAcrossStores key
+  dualWrite opName action
+
+dualWriteOnKeys :: (HedisFlow m env, TryException m) => Text -> [Text] -> m a -> m a
+dualWriteOnKeys opName keys action = do
+  active <- isDualWriteActive
+  when active $ mapM_ syncKeyAcrossStores keys
+  dualWrite opName action
+
+readWithFallback :: (HedisFlow m env, TryException m) => Text -> (a -> Bool) -> m a -> m a
+readWithFallback opName isMiss action = do
+  active <- isDualWriteActive
+  if not active
+    then action
+    else do
+      res <- withPrimaryRedisOnly action
+      if not (isMiss res)
+        then pure res
+        else do
+          secondaryRes <- withTryCatch opName (withSecondaryRedisOnly action)
+          case secondaryRes of
+            Left err -> logMigrationError opName ("Secondary read failed: " <> show err) $> res
+            Right fallbackRes -> pure fallbackRes
+
+syncKeyAcrossStores :: (HedisFlow m env, TryException m) => Text -> m ()
+syncKeyAcrossStores key = do
+  prefKey <- buildKey key
+  awaitSecondary <- onSecondaryConcurrently "syncKeyAcrossStores" . runHedis $ Hedis.exists prefKey
+  primaryRes <- withTryCatch "syncKeyAcrossStores" . withPrimaryRedisOnly . runHedis $ Hedis.exists prefKey
+  secondaryRes <- awaitSecondary
+  res <- withTryCatch "syncKeyAcrossStores" $
+    case (primaryRes, secondaryRes) of
+      (Right True, Right False) -> copyKeyBetweenStores False prefKey
+      (Right False, Right True) -> copyKeyBetweenStores True prefKey
+      (Right _, Right _) -> pure ()
+      (Left err, _) -> logMigrationError "syncKeyAcrossStores" $ "Primary key check failed for " <> cs prefKey <> ": " <> show err
+      (_, Left err) -> logMigrationError "syncKeyAcrossStores" $ "Secondary key check failed for " <> cs prefKey <> ": " <> err
+  whenLeft res $ \err -> logMigrationError "syncKeyAcrossStores" $ "Key sync failed for " <> cs prefKey <> ": " <> show err
+
+copyKeyBetweenStores :: (HedisFlow m env, TryException m) => Bool -> BS.ByteString -> m ()
+copyKeyBetweenStores fromSecondary prefKey = do
+  payload <- inRedisStore fromSecondary . runHedis $ Hedis.dump prefKey
+  ttlMs <- inRedisStore fromSecondary . runHedis $ Hedis.pttl prefKey
+  when (ttlMs /= -2) $ do
+    restored <- inRedisStore (not fromSecondary) . runHedisEither $ Hedis.restore prefKey (max 0 ttlMs) payload
+    case restored of
+      Left reply ->
+        unless (isBusyKeyReply reply) $
+          logMigrationError "copyKeyBetweenStores" $ "Restore failed for " <> cs prefKey <> ": " <> show reply
+      Right _ -> do
+        stillInSource <- inRedisStore fromSecondary . runHedis $ Hedis.exists prefKey
+        unless stillInSource . void . inRedisStore (not fromSecondary) . runHedis $ Hedis.del [prefKey]
+  where
+    isBusyKeyReply (Hedis.Error msg) = "BUSYKEY" `BS.isPrefixOf` msg
+    isBusyKeyReply _ = False
+
+claimOnBothStores :: (HedisFlow m env, TryException m) => Text -> Text -> m Bool -> m Bool
+claimOnBothStores opName key claim = do
+  claimedPrimary <- withPrimaryRedisOnly claim
+  active <- isDualWriteActive
+  if not (active && claimedPrimary)
+    then pure claimedPrimary
+    else do
+      secondaryRes <- withTryCatch opName (withSecondaryRedisOnly claim)
+      case secondaryRes of
+        Right True -> pure True
+        Right False -> releasePrimaryClaim
+        Left err -> do
+          logMigrationError opName ("Secondary claim failed, releasing primary claim: " <> show err)
+          releasePrimaryClaim
+  where
+    releasePrimaryClaim = do
+      withPrimaryRedisOnly . runWithPrefix_ key $ \prefKey -> Hedis.del [prefKey]
+      pure False
+
+withUniqueCounterSync :: (HedisFlow m env, TryException m) => Text -> m a -> m a
+withUniqueCounterSync key action = do
+  active <- isDualWriteActive
+  if not active
+    then action
+    else do
+      let lockKey = "RedisMigrationCounter:" <> key
+      acquired <- waitForCounterLock lockKey (200 :: Int)
+      unless acquired . throwIO . HedisReplyError $ "Could not lock counter " <> cs key <> " on both Redis stores"
+      res <- withTryCatch "withUniqueCounterSync" (alignCounterAcrossStores key >> action)
+      unlockRedis lockKey
+      either throwIO pure res
+  where
+    waitForCounterLock lockKey attemptsLeft = do
+      locked <- tryLockRedis lockKey 5
+      if locked || attemptsLeft <= 1
+        then pure locked
+        else threadDelay 10000 >> waitForCounterLock lockKey (attemptsLeft - 1)
+
+alignCounterAcrossStores :: (HedisFlow m env, TryException m) => Text -> m ()
+alignCounterAcrossStores key = do
+  syncKeyAcrossStores key
+  prefKey <- buildKey key
+  primaryVal <- withPrimaryRedisOnly . runHedis $ Hedis.get prefKey
+  secondaryVal <- withSecondaryRedisOnly . runHedis $ Hedis.get prefKey
+  case (readCounter =<< primaryVal, readCounter =<< secondaryVal) of
+    (Just p, Just s)
+      | p < s -> raiseCounter False prefKey s
+      | s < p -> raiseCounter True prefKey p
+    _ -> pure ()
+  where
+    readCounter :: BS.ByteString -> Maybe Integer
+    readCounter = readMaybe . cs
+    raiseCounter onSecondary prefKey target = do
+      logMigrationError "alignCounterAcrossStores" $ "Counter " <> cs prefKey <> " differed between stores, raising to " <> show target
+      void . inRedisStore onSecondary . runHedis $
+        (Hedis.eval raiseCounterScript [prefKey] [cs (show target :: String)] :: Redis (Either Reply Reply))
+    raiseCounterScript =
+      "local v = tonumber(redis.call('GET', KEYS[1])) "
+        <> "if v and v < tonumber(ARGV[1]) then redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL') end "
+        <> "return 1"
+
 runHedisEither' ::
   (HedisFlow m env, TryException m) => Redis (Either Reply a) -> m (Either Reply a)
 runHedisEither' action = do
@@ -451,16 +615,8 @@ tryGetFromCluster key = withLogTag "CLUSTER" $ do
 
 getImpl :: (FromJSON a, HedisFlow m env, TryException m) => (BS.ByteString -> m (Maybe a)) -> Text -> m (Maybe a)
 getImpl decodeResult key = withLogTag "Redis" $ do
-  res <- tryGetFromCluster key
-  case res of
-    Nothing -> do
-      migrating <- asks (.hedisMigrationStage)
-      if migrating
-        then do
-          res' <- tryGetFromStandalone key
-          maybe (pure Nothing) decodeResult res'
-        else pure Nothing
-    Just res' -> decodeResult res'
+  res <- readWithFallback "get" isNothing (tryGetFromCluster key)
+  maybe (pure Nothing) decodeResult res
 
 get :: (FromJSON a, HedisFlow m env, TryException m) => Text -> m (Maybe a)
 get = safeGet
@@ -511,7 +667,27 @@ mGetClusterRaw ::
   [Text] ->
   m (V.Vector (Maybe BS.ByteString))
 mGetClusterRaw [] = pure V.empty
-mGetClusterRaw keys = withLogTag "CLUSTER" $ do
+mGetClusterRaw keys = do
+  active <- isDualWriteActive
+  if not active
+    then mGetClusterRawSingle keys
+    else do
+      primary <- withPrimaryRedisOnly $ mGetClusterRawSingle keys
+      let missing = [(i, k) | (i, k, Nothing) <- DL.zip3 [0 ..] keys (V.toList primary)]
+      if null missing
+        then pure primary
+        else do
+          secondaryRes <- withTryCatch "mGetCluster" . withSecondaryRedisOnly $ mGetClusterRawSingle (map snd missing)
+          case secondaryRes of
+            Left err -> logMigrationError "mGetCluster" ("Secondary read failed: " <> show err) $> primary
+            Right fallback -> pure $! primary V.// [(i, v) | ((i, _), v@(Just _)) <- DL.zip missing (V.toList fallback)]
+
+mGetClusterRawSingle ::
+  (HedisFlow m env, TryException m) =>
+  [Text] ->
+  m (V.Vector (Maybe BS.ByteString))
+mGetClusterRawSingle [] = pure V.empty
+mGetClusterRawSingle keys = withLogTag "CLUSTER" $ do
   let !nKeys = length keys
   prefKeys <- mapM buildKey keys
   let !groups =
@@ -632,31 +808,14 @@ decodeMGetResult key (Just bs) = decodeJSONWithErrorHandler key bs (del key)
 
 set ::
   (ToJSON a, HedisFlow m env, TryException m) => Text -> a -> m ()
-set key val = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  if migrating
-    then do
-      res <- withTimeRedis "RedisStandalone" "set" $ withTryCatch "set" (runWithPrefix'_ key $ \prefKey -> Hedis.set prefKey $ BSL.toStrict $ Ae.encode val)
-      whenLeft res (\err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_SET" $ show err)
-    else pure ()
+set key val = withLogTag "Redis" . dualWrite "set" $ do
   res <- withTimeRedis "RedisCluster" "set" $ withTryCatch "set" (runWithPrefix_ key $ \prefKey -> Hedis.set prefKey $ BSL.toStrict $ Ae.encode val)
   whenLeft res (\err -> withLogTag "CLUSTER" $ logTagInfo "FAILED_TO_SET" $ show err)
 
 setExp ::
   (ToJSON a, HedisFlow m env, TryException m) => Text -> a -> ExpirationTime -> m ()
-setExp key val expirationTime = withTimeRedis "Redis" "setExp" . withLogTag "Redis" $ do
+setExp key val expirationTime = withTimeRedis "Redis" "setExp" . withLogTag "Redis" . dualWrite "setExp" $ do
   prefKey <- buildKey key
-  migrating <- asks (.hedisMigrationStage)
-  if migrating
-    then do
-      standaloneRes <-
-        withTimeRedis "RedisStandalone" "setExp" $
-          withTryCatch "setExp" $ do
-            void . runHedisTransaction' $ do
-              void . Hedis.set prefKey $ BSL.toStrict $ Ae.encode val
-              Hedis.expire prefKey (toInteger expirationTime)
-      whenLeft standaloneRes (\err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_SETEXP" $ show err)
-    else pure ()
   clusterRes <-
     withTimeRedis "RedisCluster" "setExp" $
       withTryCatch "setExp" $ do
@@ -667,29 +826,14 @@ setExp key val expirationTime = withTimeRedis "Redis" "setExp" . withLogTag "Red
 
 setNx ::
   (ToJSON a, HedisFlow m env, TryException m) => Text -> a -> m Bool
-setNx key val = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  writtenInStandalone <-
-    if migrating
-      then do
-        standaloneRes <- withTimeRedis "RedisStandalone" "setNx" $ withTryCatch "setNx" $ runWithPrefix' key $ \prefKey -> Hedis.setnx prefKey $ BSL.toStrict $ Ae.encode val
-        case standaloneRes of
-          Left err -> withLogTag "STANDALONE" (logTagInfo "FAILED_TO_SETNX" $ show err) $> False
-          Right res -> pure res
-      else pure False
+setNx key val = withLogTag "Redis" . claimOnBothStores "setNx" key $ do
   clusterRes <- withTimeRedis "RedisCluster" "setNx" $ withTryCatch "setNx" $ runWithPrefix key $ \prefKey -> Hedis.setnx prefKey $ BSL.toStrict $ Ae.encode val
   case clusterRes of
-    Left err -> withLogTag "CLUSTER" (logTagInfo "FAILED_TO_SETNX" $ show err) $> (writtenInStandalone || False)
-    Right res -> pure $ writtenInStandalone || res
+    Left err -> withLogTag "CLUSTER" (logTagInfo "FAILED_TO_SETNX" $ show err) $> False
+    Right res -> pure res
 
 del :: (HedisFlow m env, TryException m) => Text -> m ()
-del key = withLogTag "Redis" do
-  migrating <- asks (.hedisMigrationStage)
-  if migrating
-    then do
-      res <- withTimeRedis "RedisStandalone" "del" $ withTryCatch "del" (runWithPrefix'_ key $ \prefKey -> Hedis.del [prefKey])
-      whenLeft res (\err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_DELETE" $ show err)
-    else pure ()
+del key = withLogTag "Redis" . dualWrite "del" $ do
   res <- withTimeRedis "RedisCluster" "del" $ withTryCatch "del" (runWithPrefix_ key $ \prefKey -> Hedis.del [prefKey])
   whenLeft res (\err -> withLogTag "CLUSTER" $ logTagInfo "FAILED_TO_DELETE" $ show err)
 
@@ -710,18 +854,7 @@ delStandalone keys = withLogTag "STANDALONE" $ do
 rPushExp :: (HedisFlow m env, TryException m, ToJSON a) => Text -> [a] -> ExpirationTime -> m ()
 rPushExp key list ex = withLogTag "Redis" $ do
   prefKey <- buildKey key
-  unless (null list) $ do
-    migrating <- asks (.hedisMigrationStage)
-    if migrating
-      then do
-        standaloneRes <-
-          withTimeRedis "RedisStandalone" "rPushExp" $ do
-            withTryCatch "rPushExp" $ do
-              void . runHedisTransaction' $ do
-                void . Hedis.rpush prefKey $ map (BSL.toStrict . Ae.encode) list
-                Hedis.expire prefKey (toInteger ex)
-        whenLeft standaloneRes (\err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_PUSHEXP" $ show err)
-      else pure ()
+  unless (null list) . dualWriteOnKey "rPushExp" key $ do
     clusterRes <-
       withTimeRedis "RedisCluster" "rPushExp" $ do
         withTryCatch "rPushExp" $ do
@@ -731,31 +864,31 @@ rPushExp key list ex = withLogTag "Redis" $ do
     whenLeft clusterRes (\err -> withLogTag "CLUSTER" $ logTagInfo "FAILED_TO_PUSHEXP" $ show err)
 
 lPush :: (HedisFlow m env, TryException m, ToJSON a) => Text -> NonEmpty a -> m ()
-lPush key list = withTimeRedis "RedisCluster" "lPush" . runWithPrefix_ key $ \prefKey ->
+lPush key list = dualWriteOnKey "lPush" key . withTimeRedis "RedisCluster" "lPush" . runWithPrefix_ key $ \prefKey ->
   Hedis.lpush prefKey $ map (BSL.toStrict . Ae.encode) (toList list)
 
 rPush :: (HedisFlow m env, TryException m, ToJSON a) => Text -> NonEmpty a -> m ()
-rPush key list = withTimeRedis "RedisCluster" "rPush" . runWithPrefix_ key $ \prefKey ->
+rPush key list = dualWriteOnKey "rPush" key . withTimeRedis "RedisCluster" "rPush" . runWithPrefix_ key $ \prefKey ->
   Hedis.rpush prefKey $ map (BSL.toStrict . Ae.encode) (toList list)
 
 rPop :: (HedisFlow m env, TryException m, FromJSON a) => Text -> m (Maybe a)
-rPop key = withTimeRedis "RedisCluster" "rPop" $ do
+rPop key = dualWriteOnKey "rPop" key . withTimeRedis "RedisCluster" "rPop" $ do
   res <- runWithPrefix key $ \prefKey -> Hedis.rpop prefKey
   pure $ Ae.decode . BSL.fromStrict =<< res
 
 lTrim :: (HedisFlow m env, TryException m) => Text -> Integer -> Integer -> m ()
-lTrim key start stop = withTimeRedis "RedisCluster" "lTrim" . runWithPrefix_ key $ \prefKey ->
+lTrim key start stop = dualWriteOnKey "lTrim" key . withTimeRedis "RedisCluster" "lTrim" . runWithPrefix_ key $ \prefKey ->
   Hedis.ltrim prefKey start stop
 
 clearList :: (HedisFlow m env, TryException m) => Text -> m ()
 clearList key = lTrim key 2 1
 
 lLen :: (HedisFlow m env, TryException m) => Text -> m Integer
-lLen key = withTimeRedis "RedisCluster" "lLen" $ runWithPrefix key Hedis.llen
+lLen key = readWithFallback "lLen" (== 0) . withTimeRedis "RedisCluster" "lLen" $ runWithPrefix key Hedis.llen
 
 lRange :: (HedisFlow m env, TryException m, FromJSON a) => Text -> Integer -> Integer -> m [a]
 lRange key start stop = withTimeRedis "RedisCluster" "lRange" $ do
-  res <- runWithPrefix key $ \prefKey ->
+  res <- readWithFallback "lRange" null . runWithPrefix key $ \prefKey ->
     Hedis.lrange prefKey start stop
   mapM (\a -> Error.fromMaybeM (HedisDecodeError $ cs a) . Ae.decode $ cs a) res
 
@@ -763,29 +896,27 @@ getList :: (HedisFlow m env, TryException m, FromJSON a) => Text -> m [a]
 getList key = lRange key 0 (-1)
 
 incr :: (HedisFlow m env, TryException m) => Text -> m Integer
-incr key = withTimeRedis "RedisCluster" "incr" $ runWithPrefix key Hedis.incr
+incr key = dualWriteOnKey "incr" key . withTimeRedis "RedisCluster" "incr" $ runWithPrefix key Hedis.incr
 
 incrby :: (HedisFlow m env, TryException m) => Text -> Integer -> m Integer
-incrby key val = withTimeRedis "RedisCluster" "incrBy" $ runWithPrefix key $ flip Hedis.incrby val
+incrby key val = dualWriteOnKey "incrBy" key . withTimeRedis "RedisCluster" "incrBy" $ runWithPrefix key $ flip Hedis.incrby val
 
 decr :: (HedisFlow m env, TryException m) => Text -> m Integer
-decr key = withTimeRedis "RedisCluster" "decr" $ runWithPrefix key Hedis.decr
+decr key = dualWriteOnKey "decr" key . withTimeRedis "RedisCluster" "decr" $ runWithPrefix key Hedis.decr
 
 decrby :: (HedisFlow m env, TryException m) => Text -> Integer -> m Integer
-decrby key val = withTimeRedis "RedisCluster" "decrBy" $ runWithPrefix key $ flip Hedis.decrby val
+decrby key val = dualWriteOnKey "decrBy" key . withTimeRedis "RedisCluster" "decrBy" $ runWithPrefix key $ flip Hedis.decrby val
 
 incrByFloat :: (HedisFlow m env, TryException m) => Text -> Double -> m Double
-incrByFloat key toAdd = withTimeRedis "RedisCluster" "incrByFloat" . runWithPrefix key $ \prefKey ->
+incrByFloat key toAdd = dualWriteOnKey "incrByFloat" key . withTimeRedis "RedisCluster" "incrByFloat" . runWithPrefix key $ \prefKey ->
   Hedis.incrbyfloat prefKey toAdd
 
 expire :: (HedisFlow m env, TryException m) => Text -> ExpirationTime -> m ()
-expire key expirationTime = do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating . withTimeRedis "RedisStandalone" "expire" . runWithPrefix'_ key $ \prefKey -> Hedis.expire prefKey (toInteger expirationTime)
-  withTimeRedis "RedisCluster" "expire" . runWithPrefix_ key $ \prefKey -> Hedis.expire prefKey (toInteger expirationTime)
+expire key expirationTime =
+  dualWrite "expire" . withTimeRedis "RedisCluster" "expire" . runWithPrefix_ key $ \prefKey -> Hedis.expire prefKey (toInteger expirationTime)
 
 setNxExpire :: (ToJSON a, HedisFlow m env, TryException m) => Text -> ExpirationTime -> a -> m Bool
-setNxExpire key expirationTime val = withTimeRedis "RedisCluster" "setNxExpire" $ do
+setNxExpire key expirationTime val = withTimeRedis "RedisCluster" "setNxExpire" . claimOnBothStores "setNxExpire" key $ do
   eithRes <- runWithPrefixEither key $ \prefKey ->
     Hedis.setOpts prefKey (cs $ Ae.encode val) $
       Hedis.SetOpts (Just $ toInteger expirationTime) Nothing (Just Hedis.Nx)
@@ -794,7 +925,7 @@ setNxExpire key expirationTime val = withTimeRedis "RedisCluster" "setNxExpire" 
     _ -> False
 
 decrIfExist :: (HedisFlow m env, TryException m) => Text -> m Integer
-decrIfExist key = do
+decrIfExist key = dualWriteOnKey "decrIfExist" key $ do
   res <- withTimeRedis "RedisCluster" "decrIfExist" $
     runWithPrefix key $ \prefKey ->
       Hedis.eval
@@ -815,7 +946,7 @@ zAddIfPossibleArgs :: (Text, Double) -> Int -> Double -> [BS.ByteString]
 zAddIfPossibleArgs (member, score) maxSize fromScore = [cs (show fromScore :: String), cs (show score :: String), cs (show maxSize :: String), cs member]
 
 zAddIfPossible :: (HedisFlow m env, TryException m) => Text -> (Text, Double) -> Int -> Double -> m Integer
-zAddIfPossible key (member, score) maxSize fromScore = do
+zAddIfPossible key (member, score) maxSize fromScore = dualWriteOnKey "zAddIfPossible" key $ do
   result <- withTimeRedis "RedisCluster" "zAddIfPossible" $
     runWithPrefix key $ \prefKey ->
       Hedis.eval (cs zAddIfPossibleScript) [prefKey] (zAddIfPossibleArgs (member, score) maxSize fromScore)
@@ -825,9 +956,12 @@ zAddIfPossible key (member, score) maxSize fromScore = do
     _ -> pure (-1)
 
 zAddIfPossibleMany :: (HedisFlow m env, TryException m) => [Text] -> (Text, Double) -> Int -> Double -> m [Integer]
-zAddIfPossibleMany keys (member, score) maxSize fromScore =
-  map (fromMaybe (-1))
-    <$> runPipelinedByKey "zAddIfPossibleMany" (\prefKey -> Hedis.eval (cs zAddIfPossibleScript) [prefKey] (zAddIfPossibleArgs (member, score) maxSize fromScore)) keys
+zAddIfPossibleMany keys (member, score) maxSize fromScore = do
+  active <- isDualWriteActive
+  when active $ mapM_ syncKeyAcrossStores keys
+  dualWrite "zAddIfPossibleMany" $
+    map (fromMaybe (-1))
+      <$> runPipelinedByKey "zAddIfPossibleMany" (\prefKey -> Hedis.eval (cs zAddIfPossibleScript) [prefKey] (zAddIfPossibleArgs (member, score) maxSize fromScore)) keys
 
 tryLockRedis :: (HedisFlow m env, TryException m) => Text -> ExpirationTime -> m Bool
 tryLockRedis key timeout = setNxExpire (buildLockResourceName key) timeout ()
@@ -899,19 +1033,8 @@ buildLockResourceName :: (IsString a) => Text -> a
 buildLockResourceName key = fromString $ "mobility:locker:" <> Text.unpack key
 
 hSetExp :: (ToJSON a, HedisFlow m env, TryException m) => Text -> Text -> a -> ExpirationTime -> m ()
-hSetExp key field value expirationTime = withLogTag "Redis" $ do
+hSetExp key field value expirationTime = withLogTag "Redis" . dualWriteOnKey "hSetExp" key $ do
   prefKey <- buildKey key
-  migrating <- asks (.hedisMigrationStage)
-  if migrating
-    then do
-      standaloneRes <-
-        withTimeRedis "RedisStandalone" "hSetExp" $ do
-          withTryCatch "hSetExp" $ do
-            void . runHedisTransaction' $ do
-              void . Hedis.hset prefKey (cs field) $ BSL.toStrict $ Ae.encode value
-              Hedis.expire prefKey (toInteger expirationTime)
-      whenLeft standaloneRes (\err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_HSETEXP" $ show err)
-    else pure ()
   clusterRes <-
     withTimeRedis "RedisCluster" "hSetExp" $ do
       withTryCatch "hSetExp" $ do
@@ -925,20 +1048,13 @@ hSetExp key field value expirationTime = withLogTag "Redis" $ do
 -- HSET and the conditional EXPIRE run as one Lua script: as two round trips
 -- the key would be left with no expiry at all if the pod died in between.
 hSetExpIfNoTtl :: (ToJSON a, HedisFlow m env, TryException m) => Text -> Text -> a -> ExpirationTime -> m ()
-hSetExpIfNoTtl key field value expirationTime = withLogTag "Redis" $ do
+hSetExpIfNoTtl key field value expirationTime = withLogTag "Redis" . dualWriteOnKey "hSetExpIfNoTtl" key $ do
   prefKey <- buildKey key
   let args =
         [ cs field,
           BSL.toStrict $ Ae.encode value,
           cs (show (toInteger expirationTime) :: String)
         ]
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    standaloneRes <-
-      withTimeRedis "RedisStandalone" "hSetExpIfNoTtl" $ do
-        withTryCatch "hSetExpIfNoTtl" $ do
-          void . runHedis' $ (Hedis.eval script [prefKey] args :: Redis (Either Reply Reply))
-    whenLeft standaloneRes (\err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_HSETEXPIFNOTTL" $ show err)
   clusterRes <-
     withTimeRedis "RedisCluster" "hSetExpIfNoTtl" $ do
       withTryCatch "hSetExpIfNoTtl" $ do
@@ -956,7 +1072,7 @@ hSetExpIfNoTtl key field value expirationTime = withLogTag "Redis" $ do
 safeHGet :: (FromJSON a, HedisFlow m env, TryException m) => Text -> Text -> m (Maybe a)
 safeHGet key field =
   withTimeRedis "RedisCluster" "safeHGet" $ do
-    maybeBS <- runWithPrefix key (`Hedis.hget` cs field)
+    maybeBS <- readWithFallback "safeHGet" isNothing $ runWithPrefix key (`Hedis.hget` cs field)
     case maybeBS of
       Nothing -> pure Nothing
       Just bs -> decodeJSONWithErrorHandler key bs (hDel key [field])
@@ -964,7 +1080,7 @@ safeHGet key field =
 hGet :: (FromJSON a, HedisFlow m env, TryException m) => Text -> Text -> m (Maybe a)
 hGet key field =
   withTimeRedis "RedisCluster" "hGet" $ do
-    maybeBS <- runWithPrefix key (`Hedis.hget` cs field)
+    maybeBS <- readWithFallback "hGet" isNothing $ runWithPrefix key (`Hedis.hget` cs field)
     case maybeBS of
       Nothing -> pure Nothing
       Just bs -> Error.fromMaybeM (HedisDecodeError $ cs bs) $ Ae.decode $ BSL.fromStrict bs
@@ -973,7 +1089,7 @@ hmGet :: (FromJSON a, HedisFlow m env, TryException m) => Text -> [Text] -> m [M
 hmGet _ [] = pure [] -- HMGET with no fields is a redis syntax error ("wrong number of arguments")
 hmGet key fields =
   withTimeRedis "RedisCluster" "hmGet" $ do
-    listBS <- runWithPrefix key (`Hedis.hmget` map cs fields)
+    listBS <- readWithFallback "hmGet" (Kernel.Prelude.all isNothing) $ runWithPrefix key (`Hedis.hmget` map cs fields)
     mapM decodeBS listBS
   where
     decodeBS :: (FromJSON a, HedisFlow m env, TryException m) => Maybe BS.ByteString -> m (Maybe a)
@@ -982,29 +1098,19 @@ hmGet key fields =
 
 hDel :: (HedisFlow m env, TryException m) => Text -> [Text] -> m ()
 hDel _ [] = pure () -- HDEL with no fields is a redis syntax error ("wrong number of arguments")
-hDel key fields = withTimeRedis "RedisCluster" "hDel" $ runWithPrefix_ key (`Hedis.hdel` map cs fields)
+hDel key fields = dualWriteOnKey "hDel" key . withTimeRedis "RedisCluster" "hDel" $ runWithPrefix_ key (`Hedis.hdel` map cs fields)
 
 hGetAll :: (FromJSON a, HedisFlow m env, TryException m) => Text -> m [(Text, a)]
 hGetAll key = withTimeRedis "RedisCluster" "hGetAll" $ do
-  hMap <- runWithPrefix key Hedis.hgetall
+  hMap <- readWithFallback "hGetAll" null $ runWithPrefix key Hedis.hgetall
   pure $ mapMaybe (\(k, val) -> (cs k,) <$> Ae.decode (BSL.fromStrict val)) hMap
 
 hLen :: (HedisFlow m env, TryException m) => Text -> m Integer
-hLen key = withTimeRedis "RedisCluster" "hLen" $ runWithPrefix key Hedis.hlen
+hLen key = readWithFallback "hLen" (== 0) . withTimeRedis "RedisCluster" "hLen" $ runWithPrefix key Hedis.hlen
 
 zAddExp :: (ToJSON Integer, HedisFlow m env, TryException m) => Text -> Text -> Integer -> ExpirationTime -> m ()
-zAddExp key field value expirationTime = withLogTag "Redis" $ do
+zAddExp key field value expirationTime = withLogTag "Redis" . dualWriteOnKey "zAddExp" key $ do
   prefKey <- buildKey key
-  migrating <- asks (.hedisMigrationStage)
-  if migrating
-    then do
-      standaloneRes <-
-        withTryCatch "zAddExp" $ do
-          void . runHedisTransaction' $ do
-            void . Hedis.zadd prefKey $ [(fromIntegral value, cs field)]
-            Hedis.expire prefKey (toInteger expirationTime)
-      whenLeft standaloneRes (\err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_ZADDEXP" $ show err)
-    else pure ()
   clusterRes <-
     withTryCatch "zAddExp" $ do
       void . runHedisTransaction $ do
@@ -1014,7 +1120,7 @@ zAddExp key field value expirationTime = withLogTag "Redis" $ do
 
 zrevrangeWithscores :: (HedisFlow m env, TryException m) => Text -> Integer -> Integer -> m [(Text, Double)]
 zrevrangeWithscores key start stop = do
-  res <- runWithPrefix key $ \prefKey ->
+  res <- readWithFallback "zrevrangeWithscores" null . runWithPrefix key $ \prefKey ->
     Hedis.zrevrangeWithscores prefKey start stop
   pure $ map (\(k, score) -> (cs' k, score)) res
   where
@@ -1022,35 +1128,25 @@ zrevrangeWithscores key start stop = do
     cs' = cs
 
 zScore :: (FromJSON Double, HedisFlow m env, TryException m) => Text -> Text -> m (Maybe Double)
-zScore key member = do
-  maybeZS <- runWithPrefix key (`Hedis.zscore` cs member)
-  pure maybeZS
+zScore key member = readWithFallback "zScore" isNothing $ runWithPrefix key (`Hedis.zscore` cs member)
 
 zRevRank :: (FromJSON Integer, HedisFlow m env, TryException m) => Text -> Text -> m (Maybe Integer)
-zRevRank key member = do
-  maybeZr <- runWithPrefix key (`Hedis.zrevrank` cs member)
-  pure maybeZr
+zRevRank key member = readWithFallback "zRevRank" isNothing $ runWithPrefix key (`Hedis.zrevrank` cs member)
 
 zCard :: (HedisFlow m env, TryException m) => Text -> m Integer
-zCard key = runWithPrefix key Hedis.zcard
+zCard key = readWithFallback "zCard" (== 0) $ runWithPrefix key Hedis.zcard
 
 zAdd ::
   (ToJSON member, HedisFlow m env, TryException m) =>
   Text ->
   [(Double, member)] ->
   m ()
-zAdd key members = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  if migrating
-    then do
-      res <- withTimeRedis "RedisStandalone" "zAdd" $ withTryCatch "zAdd" (runWithPrefix'_ key $ \prefKey -> Hedis.zadd prefKey $ map (\(score, member) -> (score, BSL.toStrict $ Ae.encode member)) members)
-      whenLeft res (\err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_ZADD" $ show err)
-    else pure ()
+zAdd key members = withLogTag "Redis" . dualWriteOnKey "zAdd" key $ do
   res <- withTimeRedis "RedisCluster" "zAdd" $ withTryCatch "zAdd" (runWithPrefix_ key $ \prefKey -> Hedis.zadd prefKey $ map (\(score, member) -> (score, BSL.toStrict $ Ae.encode member)) members)
   whenLeft res (\err -> withLogTag "CLUSTER" $ logTagInfo "FAILED_TO_ZADD" $ show err)
 
 zCount :: (HedisFlow m env, TryException m) => Text -> Double -> Double -> m Integer
-zCount key mn mx = withTimeRedis "RedisStandalone" "zCount" $ runWithPrefix key $ \prefKey -> Hedis.zcount prefKey mn mx
+zCount key mn mx = readWithFallback "zCount" (== 0) . withTimeRedis "RedisStandalone" "zCount" $ runWithPrefix key $ \prefKey -> Hedis.zcount prefKey mn mx
 
 zIncrBy ::
   (ToJSON member, HedisFlow m env, TryException m) =>
@@ -1058,13 +1154,7 @@ zIncrBy ::
   Integer ->
   member ->
   m ()
-zIncrBy key increment member = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  if migrating
-    then do
-      res <- withTimeRedis "RedisStandalone" "zIncrBy" $ withTryCatch "zIncrBy" (runWithPrefix'_ key $ \prefKey -> Hedis.zincrby prefKey increment (BSL.toStrict $ Ae.encode member))
-      whenLeft res (\err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_ZINCRBY" $ show err)
-    else pure ()
+zIncrBy key increment member = withLogTag "Redis" . dualWriteOnKey "zIncrBy" key $ do
   res <- withTimeRedis "RedisCluster" "zIncrBy" $ withTryCatch "zIncrBy" (runWithPrefix_ key $ \prefKey -> Hedis.zincrby prefKey increment (BSL.toStrict $ Ae.encode member))
   whenLeft res (\err -> withLogTag "CLUSTER" $ logTagInfo "FAILED_TO_ZINCRBY" $ show err)
 
@@ -1072,12 +1162,8 @@ xInfoGroups ::
   (HedisFlow m env, TryException m) =>
   Text -> -- Stream key
   m Bool
-xInfoGroups key = do
-  migrating <- asks (.hedisMigrationStage)
-  eitherMaybeBS <-
-    if migrating
-      then withTimeRedis "RedisStandalone" "xInfoGroups" $ withTryCatch "xInfoGroups" (runWithPrefix' key Hedis.xinfoGroups)
-      else withTimeRedis "RedisCluster" "xInfoGroups" $ withTryCatch "xInfoGroups" (runWithPrefix key Hedis.xinfoGroups)
+xInfoGroups key = withPrimaryRedisOnly $ do
+  eitherMaybeBS <- withTimeRedis "RedisCluster" "xInfoGroups" $ withTryCatch "xInfoGroups" (runWithPrefix key Hedis.xinfoGroups)
   ls <-
     case eitherMaybeBS of
       Left err -> logTagInfo "ERROR_WHILE_GET_XInfoGroups" (show err) $> []
@@ -1091,11 +1177,7 @@ xGroupCreate ::
   Text -> -- Group name
   Text -> -- Start ID
   m ()
-xGroupCreate key groupName startId = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "xGroupCreate" $ withTryCatch "xGroupCreate" (runWithPrefix'_ key $ \prefKey -> Hedis.xgroupCreate prefKey (cs groupName) (cs startId))
-    whenLeft res (withLogTag "STANDALONE" . logTagInfo "FAILED_TO_xGroupCreate" . show)
+xGroupCreate key groupName startId = withLogTag "Redis" . dualWrite "xGroupCreate" $ do
   res <- withTimeRedis "RedisCluster" "xGroupCreate" $ withTryCatch "xGroupCreate" (runWithPrefix_ key $ \prefKey -> Hedis.xgroupCreate prefKey (cs groupName) (cs startId))
   whenLeft res (withLogTag "CLUSTER" . logTagInfo "FAILED_TO_xGroupCreate" . show)
 
@@ -1115,12 +1197,8 @@ xReadGroup groupName consumerName pairsList = do
   let bsPairsList = map (\(stream, id) -> (cs stream, cs id)) pairsList
   let mbKeyVal = listToMaybe bsPairsList
   case mbKeyVal of
-    Just keyVal -> do
-      migrating <- asks (.hedisMigrationStage)
-      eitherMaybeBS <-
-        if migrating
-          then withTimeRedis "RedisStandalone" "XReadGroup" $ withTryCatch "xReadGroup" (runWithPrefix' (cs $ fst keyVal) $ \_ -> Hedis.xreadGroup (cs groupName) (cs consumerName) bsPairsList)
-          else withTimeRedis "RedisCluster" "XReadGroup" $ withTryCatch "xReadGroup" (runWithPrefix (cs $ fst keyVal) $ \_ -> Hedis.xreadGroup (cs groupName) (cs consumerName) bsPairsList)
+    Just keyVal -> readWithFallback "xReadGroup" noStreamRecords $ do
+      eitherMaybeBS <- withTimeRedis "RedisCluster" "XReadGroup" $ withTryCatch "xReadGroup" (runWithPrefix (cs $ fst keyVal) $ \_ -> Hedis.xreadGroup (cs groupName) (cs consumerName) bsPairsList)
       mbRes <-
         case eitherMaybeBS of
           Left err -> logTagInfo "ERROR_WHILE_GET_XReadGroup" (show err) $> Nothing
@@ -1129,6 +1207,9 @@ xReadGroup groupName consumerName pairsList = do
         Just res -> return $ Just (map convertFromHedisResponse res)
         Nothing -> pure Nothing
     Nothing -> pure Nothing
+
+noStreamRecords :: Maybe [XReadResponse] -> Bool
+noStreamRecords = maybe True (Kernel.Prelude.all (null . records))
 
 xReadGroupOpts ::
   (HedisFlow m env, TryException m) =>
@@ -1143,12 +1224,8 @@ xReadGroupOpts groupName consumerName pairsList block_ recordCount_ = do
   let bsPairsList = map (\(stream, id) -> (cs stream, cs id)) pairsList
   let mbKeyVal = listToMaybe bsPairsList
   case mbKeyVal of
-    Just keyVal -> do
-      migrating <- asks (.hedisMigrationStage)
-      eitherMaybeBS <-
-        if migrating
-          then withTimeRedis "RedisStandalone" "xReadGroupOpts" $ withTryCatch "xReadGroupOpts" (runWithPrefix' (cs $ fst keyVal) $ \_ -> Hedis.xreadGroupOpts (cs groupName) (cs consumerName) bsPairsList opts)
-          else withTimeRedis "RedisCluster" "xReadGroupOpts" $ withTryCatch "xReadGroupOpts" (runWithPrefix (cs $ fst keyVal) $ \_ -> Hedis.xreadGroupOpts (cs groupName) (cs consumerName) bsPairsList opts)
+    Just keyVal -> readWithFallback "xReadGroupOpts" noStreamRecords $ do
+      eitherMaybeBS <- withTimeRedis "RedisCluster" "xReadGroupOpts" $ withTryCatch "xReadGroupOpts" (runWithPrefix (cs $ fst keyVal) $ \_ -> Hedis.xreadGroupOpts (cs groupName) (cs consumerName) bsPairsList opts)
       mbRes <-
         case eitherMaybeBS of
           Left err -> logTagInfo "ERROR_WHILE_GET_XReadGroupOpts" (show err) $> Nothing
@@ -1159,11 +1236,7 @@ xReadGroupOpts groupName consumerName pairsList block_ recordCount_ = do
     Nothing -> pure Nothing
 
 xAdd :: (HedisFlow m env, TryException m) => Text -> Text -> [(BS.ByteString, BS.ByteString)] -> m BS.ByteString
-xAdd key entryId fieldValues = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "xadd" $ withTryCatch "xAdd" (runWithPrefix'_ key $ \prefKey -> Hedis.xadd prefKey (cs entryId) fieldValues)
-    whenLeft res (withLogTag "STANDALONE" . logTagInfo "FAILED_TO_xadd" . show)
+xAdd key entryId fieldValues = withLogTag "Redis" . withPrimaryRedisOnly $ do
   res <- withTimeRedis "RedisCluster" "xadd" $ withTryCatch "xAdd" (runWithPrefix key $ \prefKey -> Hedis.xadd prefKey (cs entryId) fieldValues)
   case res of
     Left err -> do
@@ -1172,18 +1245,8 @@ xAdd key entryId fieldValues = withLogTag "Redis" $ do
     Right items -> pure items
 
 xAddExp :: (HedisFlow m env, TryException m) => Text -> Text -> [(BS.ByteString, BS.ByteString)] -> ExpirationTime -> m ()
-xAddExp key entryId fieldValues expirationTime = withLogTag "Redis" $ do
+xAddExp key entryId fieldValues expirationTime = withLogTag "Redis" . withPrimaryRedisOnly $ do
   prefKey <- buildKey key
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <-
-      withTimeRedis "RedisStandalone" "xaddExp" $
-        withTryCatch "xAddExp" $ do
-          void $
-            runHedisTransaction' $ do
-              void $ Hedis.xadd prefKey (cs entryId) fieldValues
-              Hedis.expire prefKey (toInteger expirationTime)
-    whenLeft res (withLogTag "STANDALONE" . logTagInfo "FAILED_TO_xaddExp" . show)
   clusterRes <-
     withTimeRedis "RedisCluster" "xaddExp" $
       withTryCatch "xAddExp" $ do
@@ -1194,11 +1257,7 @@ xAddExp key entryId fieldValues expirationTime = withLogTag "Redis" $ do
   whenLeft clusterRes (withLogTag "CLUSTER" . logTagInfo "FAILED_TO_XADDEXP" . show)
 
 zRangeByScoreByCount :: (HedisFlow m env, TryException m) => Text -> Double -> Double -> Integer -> Integer -> m [BS.ByteString]
-zRangeByScoreByCount key start end offset limit = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "zRangeByScoreByCount" $ withTryCatch "zRangeByScoreByCount" (runWithPrefix'_ key $ \prefKey -> Hedis.zrangebyscoreLimit prefKey start end offset limit)
-    whenLeft res (withLogTag "STANDALONE" . logTagInfo "FAILED_TO_ZRANGEBYSCOREBYCOUNT" . show)
+zRangeByScoreByCount key start end offset limit = withLogTag "Redis" . readWithFallback "zRangeByScoreByCount" null $ do
   res <- withTimeRedis "RedisCluster" "zRangeByScoreByCount" $ withTryCatch "zRangeByScoreByCount" (runWithPrefix key $ \prefKey -> Hedis.zrangebyscoreLimit prefKey start end offset limit)
   case res of
     Left err -> do
@@ -1207,11 +1266,7 @@ zRangeByScoreByCount key start end offset limit = withLogTag "Redis" $ do
     Right items -> pure items
 
 zRangeByScore :: (HedisFlow m env, TryException m) => Text -> Double -> Double -> m [BS.ByteString]
-zRangeByScore key start end = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "zRangeByScore" $ withTryCatch "zRangeByScore" (runWithPrefix'_ key $ \prefKey -> Hedis.zrangebyscore prefKey start end)
-    whenLeft res (withLogTag "STANDALONE" . logTagInfo "FAILED_TO_ZRANGEBYSCORE" . show)
+zRangeByScore key start end = withLogTag "Redis" . readWithFallback "zRangeByScore" null $ do
   res <- withTimeRedis "RedisCluster" "zRangeByScore" $ withTryCatch "zRangeByScore" (runWithPrefix key $ \prefKey -> Hedis.zrangebyscore prefKey start end)
   case res of
     Left err -> do
@@ -1220,11 +1275,7 @@ zRangeByScore key start end = withLogTag "Redis" $ do
     Right items -> pure items
 
 zRange :: (HedisFlow m env, TryException m) => Text -> Integer -> Integer -> m [BS.ByteString]
-zRange key start end = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "zRange" $ withTryCatch "zRange" (runWithPrefix'_ key $ \prefKey -> Hedis.zrange prefKey start end)
-    whenLeft res (withLogTag "STANDALONE" . logTagInfo "FAILED_TO_ZRANGE" . show)
+zRange key start end = withLogTag "Redis" . readWithFallback "zRange" null $ do
   res <- withTimeRedis "RedisCluster" "zRange" $ withTryCatch "zRange" (runWithPrefix key $ \prefKey -> Hedis.zrange prefKey start end)
   case res of
     Left err -> do
@@ -1233,11 +1284,7 @@ zRange key start end = withLogTag "Redis" $ do
     Right items -> pure items
 
 zRangeWithScores :: (HedisFlow m env, TryException m) => Text -> Integer -> Integer -> m [(BS.ByteString, Double)]
-zRangeWithScores key start end = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "zRangeWithScores" $ withTryCatch "zRangeWithScores" (runWithPrefix'_ key $ \prefKey -> Hedis.zrangeWithscores prefKey start end)
-    whenLeft res (withLogTag "STANDALONE" . logTagInfo "FAILED_TO_ZRANGE_WITH_SCORES" . show)
+zRangeWithScores key start end = withLogTag "Redis" . readWithFallback "zRangeWithScores" null $ do
   res <- withTimeRedis "RedisCluster" "zRangeWithScores" $ withTryCatch "zRangeWithScores" (runWithPrefix key $ \prefKey -> Hedis.zrangeWithscores prefKey start end)
   case res of
     Left err -> do
@@ -1246,13 +1293,7 @@ zRangeWithScores key start end = withLogTag "Redis" $ do
     Right items -> pure items
 
 zRemRangeByScore :: (HedisFlow m env, TryException m) => Text -> Double -> Double -> m Integer
-zRemRangeByScore key start end = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "zRemRangeByScore" $ withTryCatch "zRemRangeByScore" (runWithPrefix'_ key $ \prefKey -> Hedis.zremrangebyscore prefKey start end)
-    case res of
-      Left err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_ZREMRANGEBYSCORE" $ show err
-      Right items -> pure items
+zRemRangeByScore key start end = withLogTag "Redis" . dualWriteOnKey "zRemRangeByScore" key $ do
   res <- withTimeRedis "RedisCluster" "zRemRangeByScore" $ withTryCatch "zRemRangeByScore" (runWithPrefix key $ \prefKey -> Hedis.zremrangebyscore prefKey start end)
   case res of
     Left err -> do
@@ -1261,13 +1302,7 @@ zRemRangeByScore key start end = withLogTag "Redis" $ do
     Right items -> pure items
 
 zRem :: (HedisFlow m env, TryException m) => Text -> [Text] -> m Integer
-zRem key members = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "zRem" $ withTryCatch "zRem" (runWithPrefix'_ key $ \prefKey -> Hedis.zrem prefKey (map cs members))
-    case res of
-      Left err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_ZREM" $ show err
-      Right items -> pure items
+zRem key members = withLogTag "Redis" . dualWriteOnKey "zRem" key $ do
   res <- withTimeRedis "RedisCluster" "zRem" $ withTryCatch "zRem" (runWithPrefix key $ \prefKey -> Hedis.zrem prefKey (map cs members))
   case res of
     Left err -> do
@@ -1276,24 +1311,12 @@ zRem key members = withLogTag "Redis" $ do
     Right items -> pure items
 
 zRem' :: (ToJSON member, HedisFlow m env, TryException m) => Text -> [member] -> m ()
-zRem' key members = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  if migrating
-    then do
-      res <- withTimeRedis "RedisStandalone" "zRem" $ withTryCatch "zRem'" (runWithPrefix'_ key $ \prefKey -> Hedis.zrem prefKey $ map (\val -> BSL.toStrict $ Ae.encode val) members)
-      whenLeft res (\err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_ZREM" $ show err)
-    else pure ()
+zRem' key members = withLogTag "Redis" . dualWriteOnKey "zRem'" key $ do
   res <- withTimeRedis "RedisCluster" "zRem" $ withTryCatch "zRem'" (runWithPrefix_ key $ \prefKey -> Hedis.zrem prefKey $ map (\val -> BSL.toStrict $ Ae.encode val) members)
   whenLeft res (\err -> withLogTag "CLUSTER" $ logTagInfo "FAILED_TO_ZREM" $ show err)
 
 xDel :: (HedisFlow m env, TryException m) => Text -> [BS.ByteString] -> m Integer
-xDel key entryId = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "xDel" $ withTryCatch "xDel" (runWithPrefix'_ key $ \prefKey -> Hedis.xdel prefKey entryId)
-    case res of
-      Left err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_XDEL" $ show err
-      Right items -> pure items
+xDel key entryId = withLogTag "Redis" . dualWrite "xDel" $ do
   res <- withTimeRedis "RedisCluster" "xDel" $ withTryCatch "xDel" (runWithPrefix key $ \prefKey -> Hedis.xdel prefKey entryId)
   case res of
     Left err -> do
@@ -1302,13 +1325,7 @@ xDel key entryId = withLogTag "Redis" $ do
     Right items -> pure items
 
 xAck :: (HedisFlow m env, TryException m) => Text -> Text -> [BS.ByteString] -> m Integer
-xAck key groupName entryId = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "xAck" $ withTryCatch "xAck" (runWithPrefix'_ key $ \prefKey -> Hedis.xack prefKey (cs groupName) entryId)
-    case res of
-      Left err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_xAck" $ show err
-      Right items -> pure items
+xAck key groupName entryId = withLogTag "Redis" . dualWrite "xAck" $ do
   res <- withTimeRedis "RedisCluster" "xAck" $ withTryCatch "xAck" (runWithPrefix key $ \prefKey -> Hedis.xack prefKey (cs groupName) entryId)
   case res of
     Left err -> do
@@ -1318,13 +1335,7 @@ xAck key groupName entryId = withLogTag "Redis" $ do
 
 -- | Number of entries currently in a stream (XLEN). Returns -1 on error.
 xLen :: (HedisFlow m env, TryException m) => Text -> m Integer
-xLen key = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "xLen" $ withTryCatch "xLen" (runWithPrefix'_ key $ \prefKey -> Hedis.xlen prefKey)
-    case res of
-      Left err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_xLen" $ show err
-      Right _ -> pure ()
+xLen key = withLogTag "Redis" . withPrimaryRedisOnly $ do
   res <- withTimeRedis "RedisCluster" "xLen" $ withTryCatch "xLen" (runWithPrefix key $ \prefKey -> Hedis.xlen prefKey)
   case res of
     Left err -> do
@@ -1337,12 +1348,8 @@ xPendingSummary ::
   Text -> -- stream key
   Text -> -- group name
   m (Maybe XPendingSummaryResponse)
-xPendingSummary key groupName = do
-  migrating <- asks (.hedisMigrationStage)
-  eitherRes <-
-    if migrating
-      then withTimeRedis "RedisStandalone" "xPendingSummary" $ withTryCatch "xPendingSummary" (runWithPrefix' key $ \prefKey -> sendXPendingSummary prefKey)
-      else withTimeRedis "RedisCluster" "xPendingSummary" $ withTryCatch "xPendingSummary" (runWithPrefix key $ \prefKey -> sendXPendingSummary prefKey)
+xPendingSummary key groupName = readWithFallback "xPendingSummary" (maybe True ((== 0) . numPendingMessages)) $ do
+  eitherRes <- withTimeRedis "RedisCluster" "xPendingSummary" $ withTryCatch "xPendingSummary" (runWithPrefix key $ \prefKey -> sendXPendingSummary prefKey)
   case eitherRes of
     Left err -> logTagInfo "ERROR_WHILE_xPendingSummary" (show err) $> Nothing
     Right res -> pure (Just res)
@@ -1379,12 +1386,8 @@ xPendingDetail ::
   Integer -> -- max entries to return
   Maybe BS.ByteString -> -- optional consumer filter
   m [XPendingDetailRecord]
-xPendingDetail key groupName startId endId maxCount mbConsumer = do
-  migrating <- asks (.hedisMigrationStage)
-  eitherRes <-
-    if migrating
-      then withTimeRedis "RedisStandalone" "xPendingDetail" $ withTryCatch "xPendingDetail" (runWithPrefix' key $ \prefKey -> Hedis.xpendingDetail prefKey (cs groupName) startId endId maxCount mbConsumer)
-      else withTimeRedis "RedisCluster" "xPendingDetail" $ withTryCatch "xPendingDetail" (runWithPrefix key $ \prefKey -> Hedis.xpendingDetail prefKey (cs groupName) startId endId maxCount mbConsumer)
+xPendingDetail key groupName startId endId maxCount mbConsumer = readWithFallback "xPendingDetail" null $ do
+  eitherRes <- withTimeRedis "RedisCluster" "xPendingDetail" $ withTryCatch "xPendingDetail" (runWithPrefix key $ \prefKey -> Hedis.xpendingDetail prefKey (cs groupName) startId endId maxCount mbConsumer)
   case eitherRes of
     Left err -> logTagInfo "ERROR_WHILE_xPendingDetail" (show err) $> []
     Right res -> pure res
@@ -1398,32 +1401,18 @@ xClaim ::
   XClaimOpts ->
   [BS.ByteString] -> -- entry ids to claim
   m [StreamsRecord]
-xClaim key groupName consumerName minIdleMs opts entryIds = do
-  migrating <- asks (.hedisMigrationStage)
-  eitherRes <-
-    if migrating
-      then withTimeRedis "RedisStandalone" "xClaim" $ withTryCatch "xClaim" (runWithPrefix' key $ \prefKey -> Hedis.xclaim prefKey (cs groupName) (cs consumerName) minIdleMs opts entryIds)
-      else withTimeRedis "RedisCluster" "xClaim" $ withTryCatch "xClaim" (runWithPrefix key $ \prefKey -> Hedis.xclaim prefKey (cs groupName) (cs consumerName) minIdleMs opts entryIds)
+xClaim key groupName consumerName minIdleMs opts entryIds = readWithFallback "xClaim" null $ do
+  eitherRes <- withTimeRedis "RedisCluster" "xClaim" $ withTryCatch "xClaim" (runWithPrefix key $ \prefKey -> Hedis.xclaim prefKey (cs groupName) (cs consumerName) minIdleMs opts entryIds)
   case eitherRes of
     Left err -> logTagInfo "ERROR_WHILE_xClaim" (show err) $> []
     Right res -> pure (map convertFromHedisRecord res)
 
 lrem :: (HedisFlow m env, TryException m) => Text -> Integer -> Text -> m Integer
-lrem key cnt value = withTimeRedis "RedisCluster" "lrem" $ runWithPrefix key $ \prefKey -> Hedis.lrem prefKey cnt (BSL.toStrict $ Ae.encode value)
+lrem key cnt value = dualWriteOnKey "lrem" key . withTimeRedis "RedisCluster" "lrem" $ runWithPrefix key $ \prefKey -> Hedis.lrem prefKey cnt (BSL.toStrict $ Ae.encode value)
 
 sAddExp :: (ToJSON a, HedisFlow m env, TryException m) => Text -> [a] -> ExpirationTime -> m ()
-sAddExp key members expirationTime = withLogTag "Redis" $ do
+sAddExp key members expirationTime = withLogTag "Redis" . dualWriteOnKey "sAddExp" key $ do
   prefKey <- buildKey key
-  migrating <- asks (.hedisMigrationStage)
-  if migrating
-    then do
-      standaloneRes <-
-        withTryCatch "sAddExp" $ do
-          void . runHedisTransaction' $ do
-            void . Hedis.sadd prefKey $ map (BSL.toStrict . Ae.encode) members
-            Hedis.expire prefKey (toInteger expirationTime)
-      whenLeft standaloneRes (\err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_SADDEXP" $ show err)
-    else pure ()
   clusterRes <-
     withTryCatch "sAddExp" $ do
       void . runHedisTransaction $ do
@@ -1432,13 +1421,7 @@ sAddExp key members expirationTime = withLogTag "Redis" $ do
   whenLeft clusterRes (\err -> withLogTag "CLUSTER" $ logTagInfo "FAILED_TO_SADDEXP" $ show err)
 
 srem :: (ToJSON a, HedisFlow m env, TryException m) => Text -> [a] -> m Integer
-srem key members = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "srem" $ withTryCatch "srem" (runWithPrefix'_ key $ \prefKey -> Hedis.srem prefKey $ map (BSL.toStrict . Ae.encode) members)
-    case res of
-      Left err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_SREM" $ show err
-      Right items -> pure items
+srem key members = withLogTag "Redis" . dualWriteOnKey "srem" key $ do
   res <- withTimeRedis "RedisCluster" "srem" $ withTryCatch "srem" (runWithPrefix key $ \prefKey -> Hedis.srem prefKey $ map (BSL.toStrict . Ae.encode) members)
   case res of
     Left err -> do
@@ -1448,17 +1431,11 @@ srem key members = withLogTag "Redis" $ do
 
 sMembers :: (FromJSON a, HedisFlow m env, TryException m) => Text -> m [a]
 sMembers key = withTimeRedis "RedisCluster" "sMembers" $ do
-  res <- runWithPrefix key Hedis.smembers
+  res <- readWithFallback "sMembers" null $ runWithPrefix key Hedis.smembers
   mapM (\a -> Error.fromMaybeM (HedisDecodeError $ cs a) . Ae.decode $ cs a) res
 
 ttl :: (HedisFlow m env, TryException m) => Text -> m Integer
-ttl key = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "ttl" $ withTryCatch "ttl" (runWithPrefix'_ key $ \prefKey -> Hedis.ttl prefKey)
-    case res of
-      Left err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_TTL" $ show err
-      Right expSec -> pure expSec
+ttl key = withLogTag "Redis" . readWithFallback "ttl" (== -2) $ do
   res <- withTimeRedis "RedisCluster" "ttl" $ withTryCatch "ttl" (runWithPrefix key $ \prefKey -> Hedis.ttl prefKey)
   case res of
     Left err -> do
@@ -1467,18 +1444,8 @@ ttl key = withLogTag "Redis" $ do
     Right expSec -> pure expSec
 
 publish :: (HedisFlow m env, TryException m, ToJSON a) => Text -> a -> m ()
-publish channel message = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
+publish channel message = withLogTag "Redis" . dualWrite "publish" $ do
   let encodedMessage = BSL.toStrict $ Ae.encode message
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "publish" $
-      withTryCatch "publish" $
-        runWithPrefix'_ channel $ \prefChannel ->
-          Hedis.publish prefChannel encodedMessage
-    whenLeft res $ \err ->
-      withLogTag "STANDALONE" $
-        logTagInfo "FAILED_TO_PUBLISH" (show err)
-
   res <- withTimeRedis "RedisCluster" "publish" $
     withTryCatch "publish" $
       runWithPrefix_ channel $ \prefChannel ->
@@ -1488,13 +1455,7 @@ publish channel message = withLogTag "Redis" $ do
       logTagInfo "FAILED_TO_PUBLISH" (show err)
 
 geoAdd :: (HedisFlow m env, TryException m) => Text -> [(Double, Double, BS.ByteString)] -> m Integer
-geoAdd key geoInfo = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    res <- withTimeRedis "RedisStandalone" "geoAdd" $ withTryCatch "geoAdd" (runWithPrefix'_ key $ \prefKey -> Hedis.geoadd prefKey geoInfo)
-    case res of
-      Left err -> withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_GEOADD" $ show err
-      Right items -> pure items
+geoAdd key geoInfo = withLogTag "Redis" . dualWriteOnKey "geoAdd" key $ do
   res <- withTimeRedis "RedisCluster" "geoAdd" $ withTryCatch "geoAdd" (runWithPrefix key $ \prefKey -> Hedis.geoadd prefKey geoInfo)
   case res of
     Left err -> do
@@ -1511,23 +1472,13 @@ geoSearch ::
   Hedis.GeoBy ->
   -- | Search results.
   m [BS.ByteString]
-geoSearch key from by = withLogTag "Redis" $ do
-  migrating <- asks (.hedisMigrationStage)
-  if migrating
-    then do
-      res <- withTimeRedis "RedisStandalone" "geosearch" $ withTryCatch "geoSearch" (runWithPrefix' key $ \prefKey -> Hedis.geosearch prefKey from by)
-      case res of
-        Left err -> do
-          withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_GEOSEARCH" $ show err
-          pure []
-        Right items -> pure items
-    else do
-      res <- withTimeRedis "RedisCluster" "geosearch" $ withTryCatch "geoSearch" (runWithPrefix key $ \prefKey -> Hedis.geosearch prefKey from by)
-      case res of
-        Left err -> do
-          withLogTag "CLUSTER" $ logTagInfo "FAILED_TO_GEOSEARCH" $ show err
-          pure [] -- Return an empty list if there was an error
-        Right items -> pure items
+geoSearch key from by = withLogTag "Redis" . readWithFallback "geoSearch" null $ do
+  res <- withTimeRedis "RedisCluster" "geosearch" $ withTryCatch "geoSearch" (runWithPrefix key $ \prefKey -> Hedis.geosearch prefKey from by)
+  case res of
+    Left err -> do
+      withLogTag "CLUSTER" $ logTagInfo "FAILED_TO_GEOSEARCH" $ show err
+      pure [] -- Return an empty list if there was an error
+    Right items -> pure items
 
 geoSearchDecoded ::
   (FromJSON a, HedisFlow m env, TryException m) =>
@@ -1541,22 +1492,14 @@ geoSearchDecoded ::
 geoSearchDecoded key from by = withLogTag "Redis" $ do
   let decodeGeoItems :: (FromJSON a, HedisFlow m env) => [BS.ByteString] -> m [a]
       decodeGeoItems = mapM (\a -> Error.fromMaybeM (HedisDecodeError $ cs a) . Ae.decode $ cs a)
-  migrating <- asks (.hedisMigrationStage)
-  if migrating
-    then do
-      res <- withTimeRedis "RedisStandalone" "geosearch" $ withTryCatch "geoSearchDecoded" (runWithPrefix' key $ \prefKey -> Hedis.geosearch prefKey from by)
-      case res of
-        Left err -> do
-          withLogTag "STANDALONE" $ logTagInfo "FAILED_TO_GEOSEARCH" $ show err
-          pure []
-        Right items -> decodeGeoItems items
-    else do
-      res <- withTimeRedis "RedisCluster" "geosearch" $ withTryCatch "geoSearchDecoded" (runWithPrefix key $ \prefKey -> Hedis.geosearch prefKey from by)
-      case res of
-        Left err -> do
-          withLogTag "CLUSTER" $ logTagInfo "FAILED_TO_GEOSEARCH" $ show err
-          pure [] -- Return an empty list if there was an error
-        Right items -> decodeGeoItems items
+  items <- readWithFallback "geoSearchDecoded" null $ do
+    res <- withTimeRedis "RedisCluster" "geosearch" $ withTryCatch "geoSearchDecoded" (runWithPrefix key $ \prefKey -> Hedis.geosearch prefKey from by)
+    case res of
+      Left err -> do
+        withLogTag "CLUSTER" $ logTagInfo "FAILED_TO_GEOSEARCH" $ show err
+        pure [] -- Return an empty list if there was an error
+      Right found -> pure found
+  decodeGeoItems items
 
 setTtlIfNone :: (HedisFlow m env, TryException m) => Text -> ExpirationTime -> m ()
 setTtlIfNone key secs = do
@@ -1569,19 +1512,8 @@ sAdd ::
   Text ->
   [a] ->
   m ()
-sAdd key members = withLogTag "Redis" $ do
+sAdd key members = withLogTag "Redis" . dualWriteOnKey "sAdd" key $ do
   let encoded = map (BSL.toStrict . Ae.encode) members
-  migrating <- asks (.hedisMigrationStage)
-  when migrating $ do
-    standaloneRes <-
-      withTimeRedis "RedisStandalone" "sAdd" $
-        withTryCatch "sAdd" $
-          runWithPrefix' key $ \prefKey ->
-            Hedis.sadd prefKey encoded
-    whenLeft standaloneRes $
-      \err ->
-        withLogTag "STANDALONE" $
-          logTagInfo "FAILED_TO_SADD" (show err)
   clusterRes <-
     withTimeRedis "RedisCluster" "sAdd" $
       withTryCatch "sAdd" $
@@ -1694,7 +1626,7 @@ setExpMany ::
   [(Text, a)] ->
   m ()
 setExpMany _ [] = pure ()
-setExpMany expirationTime pairs = withTimeRedis "RedisCluster" "setExpMany" . withLogTag "Redis" $ do
+setExpMany expirationTime pairs = withTimeRedis "RedisCluster" "setExpMany" . withLogTag "Redis" . dualWrite "setExpMany" $ do
   prefKeys <- mapM (buildKey . fst) pairs
   let vals = map (BSL.toStrict . Ae.encode . snd) pairs
       ttlArg = cs (show (toInteger expirationTime) :: String) :: BS.ByteString

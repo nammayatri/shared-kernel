@@ -39,11 +39,18 @@ prepareKvRedisClouds clouds = do
   (localCfg, peerCfgs) <- either (L.runIO . ioError . userError) pure (KSHC.splitLocalCloud clouds)
   prepareNamedRedisClusterConnection kvRedis localCfg.hedisCloudCfg
   forM_ peerCfgs $ \peer -> prepareNamedRedisClusterConnection (kvRedisCloudConnName peer.hedisCloud) peer.hedisCloudCfg
+  mbMigrationPeer <- L.runIO EnvVars.getKvMigrationPeerRedis
+  whenJust mbMigrationPeer $ \(host, port) ->
+    prepareNamedRedisClusterConnection kvRedisMigrationPeer (localCfg.hedisCloudCfg {KSHC.connectHost = host, KSHC.connectPort = port})
   let entryFor name cloudCfg = (,name) <$> cloudTypeCode cloudCfg.hedisCloud
   L.setOption KBT.KvRedisClouds $
     KBT.KvRedisCloudsCfg
-      { cloudCodes = catMaybes (entryFor kvRedis localCfg : map (\peer -> entryFor (kvRedisCloudConnName peer.hedisCloud) peer) peerCfgs)
+      { cloudCodes = catMaybes (entryFor kvRedis localCfg : map (\peer -> entryFor (kvRedisCloudConnName peer.hedisCloud) peer) peerCfgs),
+        migrationPeers = [kvRedisMigrationPeer | isJust mbMigrationPeer]
       }
+
+kvRedisMigrationPeer :: Text
+kvRedisMigrationPeer = "KVRedisMigrationPeer"
 
 prepareNamedRedisClusterConnection :: (HasCallStack, L.MonadFlow m) => Text -> KSHC.HedisCfg -> m ()
 prepareNamedRedisClusterConnection connName KSHC.HedisCfg {..} = do

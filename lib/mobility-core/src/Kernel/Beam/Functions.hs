@@ -126,6 +126,7 @@ meshConfig =
       kvRedisClouds = [],
       kvRedisCloudFallback = False,
       multiCloudReadEnabled = False,
+      kvRedisMigrationPeers = [],
       redisTtl = 18000,
       kvHardKilled = True,
       cerealEnabled = False,
@@ -325,7 +326,7 @@ setMeshConfigForFindAll modelName mSchema meshConfig' = do
 withKvRedisClouds :: L.MonadFlow m => MeshConfig -> m MeshConfig
 withKvRedisClouds cfg = do
   mbClouds <- L.getOption KBT.KvRedisClouds
-  pure $ maybe cfg (\clouds -> cfg {kvRedisClouds = clouds.cloudCodes}) mbClouds
+  pure $ maybe cfg (\clouds -> cfg {kvRedisClouds = clouds.cloudCodes, kvRedisMigrationPeers = clouds.migrationPeers}) mbClouds
 
 withUpdatedMeshConfigForFindAll :: forall table m r a. (EsqDBFlow m r, HasCallStack, ModelMeta table) => Proxy table -> (MeshConfig -> m a) -> m a
 withUpdatedMeshConfigForFindAll _ mkAction = do
