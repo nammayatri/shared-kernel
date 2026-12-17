@@ -3,6 +3,8 @@ module Kernel.Types.CloudTag
     localCloudCode,
     kvCloudFallbackEnabledFor,
     kvMultiCloudReadEnabledFor,
+    transactionalTableEnabled,
+    forceBothCloudsTableEnabled,
     tagLocalGuid,
     cloudCodeOfId,
   )
@@ -17,6 +19,12 @@ kvCloudFallbackEnabledFor = maybe False localCloudListed
 
 kvMultiCloudReadEnabledFor :: Maybe [Text] -> Bool
 kvMultiCloudReadEnabledFor = maybe False localCloudListed
+
+transactionalTableEnabled :: Maybe [Text] -> Text -> Bool
+transactionalTableEnabled mbTables modelName = maybe True (modelName `elem`) mbTables
+
+forceBothCloudsTableEnabled :: Maybe [Text] -> Text -> Bool
+forceBothCloudsTableEnabled mbTables modelName = maybe False (modelName `elem`) mbTables
 
 localCloudListed :: [Text] -> Bool
 localCloudListed clouds = maybe False (`elem` mapMaybe (cloudNameToCode . T.unpack) clouds) localCloudCode

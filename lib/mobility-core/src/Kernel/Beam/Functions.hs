@@ -74,7 +74,7 @@ import qualified Kernel.Storage.Beam.SystemConfigs as BeamSC
 import qualified Kernel.Storage.InMem as IM
 import qualified Kernel.Tools.ARTUtils as A
 import Kernel.Types.CacheFlow (CacheFlow)
-import Kernel.Types.CloudTag (kvCloudFallbackEnabledFor, kvMultiCloudReadEnabledFor)
+import Kernel.Types.CloudTag (forceBothCloudsTableEnabled, kvCloudFallbackEnabledFor, kvMultiCloudReadEnabledFor, transactionalTableEnabled)
 import Kernel.Types.Common
 import Kernel.Types.Error
 import Kernel.Utils.Error.Throwing (throwError)
@@ -242,7 +242,7 @@ getKvCloudConfig :: (EsqDBFlow m r, HasCallStack) => Text -> m KvCloudConfig
 getKvCloudConfig schema = do
   isDashboard <- inDashboardDb
   IM.withInMemCache ["kv_cloud_configs", schema, show isDashboard] 3600 $ do
-    let allOff = KvCloudConfig Nothing Nothing
+    let allOff = KvCloudConfig Nothing Nothing Nothing Nothing
     result <-
       withTryCatch "getKvCloudConfig" $ do
         conn <- getMasterBeamConfig
@@ -283,6 +283,8 @@ setMeshConfigWithTables modelName mSchema meshConfig' tables' = do
                   redisKeyPrefix' = HM.lookupDefault meshConfig'.redisKeyPrefix modelName tables'.tableRedisKeyPrefix
                   recacheEnabled = modelName `elem` fromMaybe [] tables'.tablesForRecacheFind
                   exactPagingEnabled' = modelName `elem` fromMaybe [] tables'.tablesForExactPaging
+                  transactionalTable = transactionalTableEnabled cloudConfig.kvTransactionalTables modelName
+                  forceBothCloudsTable = forceBothCloudsTableEnabled cloudConfig.kvForceBothCloudsTables modelName
               pure
                 meshConfig'
                   { meshEnabled = True,
@@ -291,8 +293,8 @@ setMeshConfigWithTables modelName mSchema meshConfig' tables' = do
                     redisTtl = redisTtl',
                     tableShardModRange = tableShardModRange',
                     redisKeyPrefix = redisKeyPrefix',
-                    kvRedisCloudFallback = kvCloudFallbackEnabledFor cloudConfig.kvCloudFallbackClouds,
-                    multiCloudReadEnabled = kvMultiCloudReadEnabledFor cloudConfig.kvMultiCloudReadClouds,
+                    kvRedisCloudFallback = forceBothCloudsTable || (transactionalTable && kvCloudFallbackEnabledFor cloudConfig.kvCloudFallbackClouds),
+                    multiCloudReadEnabled = forceBothCloudsTable || (transactionalTable && kvMultiCloudReadEnabledFor cloudConfig.kvMultiCloudReadClouds),
                     recacheFindEnabled = recacheEnabled,
                     exactPagingEnabled = exactPagingEnabled'
                   }

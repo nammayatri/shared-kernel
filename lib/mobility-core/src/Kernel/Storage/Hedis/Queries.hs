@@ -882,6 +882,38 @@ withWaitAndLockRedisWithTimeout key timeout waitTimeout delay func = do
               threadDelay delay
               getLock startTime
 
+whenWithMasterCloudLockRedis :: (HedisFlow m env, TryException m, MonadMask m) => Text -> ExpirationTime -> m () -> m ()
+whenWithMasterCloudLockRedis key timeout func = do
+  whenM (runInMasterCloudRedisCell $ tryLockRedis key timeout) $ do
+    finally func $ runInMasterCloudRedisCell $ unlockRedis key
+
+whenWithMasterCloudLockRedisAndReturnValue :: (HedisFlow m env, TryException m, MonadMask m) => Text -> ExpirationTime -> m a -> m (Either () a)
+whenWithMasterCloudLockRedisAndReturnValue key timeout func = do
+  locked <- runInMasterCloudRedisCell $ tryLockRedis key timeout
+  if locked
+    then do
+      res <- finally func $ runInMasterCloudRedisCell $ unlockRedis key
+      return $ Right res
+    else return $ Left ()
+
+withWaitAndMasterCloudLockRedisWithTimeout :: (HedisFlow m env, TryException m, MonadMask m) => Text -> ExpirationTime -> ExpirationTime -> Int -> m () -> m ()
+withWaitAndMasterCloudLockRedisWithTimeout key timeout waitTimeout delay func = do
+  startTime <- liftIO Clock.getCurrentTime
+  acquired <- getLock startTime
+  when acquired $ finally func (runInMasterCloudRedisCell $ unlockRedis key)
+  where
+    getLock startTime = do
+      lockAvailable <- runInMasterCloudRedisCell $ tryLockRedis key timeout
+      if lockAvailable
+        then pure True
+        else do
+          now <- liftIO Clock.getCurrentTime
+          if Clock.diffUTCTime now startTime >= fromIntegral waitTimeout
+            then pure False
+            else do
+              threadDelay delay
+              getLock startTime
+
 -- | datastoreName/operationName label the wait-for-lock time in the
 -- datastore_operation_duration metric (via withTimeRedis), so different callers'
 -- contention shows up as distinct series instead of one shared, meaningless total.
