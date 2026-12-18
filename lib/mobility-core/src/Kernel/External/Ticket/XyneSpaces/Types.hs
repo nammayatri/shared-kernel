@@ -40,6 +40,8 @@ data XyneInboundReq = XyneInboundReq
     externalId :: Maybe Text,
     senderName :: Maybe Text,
     senderEmail :: Maybe Text,
+    -- | Email of the Xyne user the ticket is assigned to.
+    assignedToEmail :: Maybe Text,
     -- | Free-form key/value pairs shown to the Xyne agent as a metadata
     -- side panel on the ticket. The interface layer moves everything that
     -- used to be baked into 'body' (category, ride info, customer/driver
@@ -62,6 +64,7 @@ instance ToJSON XyneInboundReq where
         <> maybe [] (\v -> ["externalId" .= v]) externalId
         <> maybe [] (\v -> ["senderName" .= v]) senderName
         <> maybe [] (\v -> ["senderEmail" .= v]) senderEmail
+        <> maybe [] (\v -> ["assignedToEmail" .= v]) assignedToEmail
         <> maybe [] (\m -> if Map.null m then [] else ["additionalFormFields" .= m]) additionalFormFields
 
 -- | Response body for @POST /api/apps/ticket/appDeskInbound@.
