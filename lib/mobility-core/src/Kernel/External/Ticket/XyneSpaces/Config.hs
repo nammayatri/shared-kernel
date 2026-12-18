@@ -28,12 +28,6 @@ data XyneSpacesCfg = XyneSpacesCfg
     -- | Channel for tickets raised from ride-end feedback. 'Nothing' keeps
     -- them in 'channelId'.
     rideEndFeedbackChannelId :: Maybe Text,
-    -- | Channel for app issue tickets about special rides (intercity, rental,
-    -- airport, scheduled). 'Nothing' keeps them in 'channelId'.
-    specialRideChannelId :: Maybe Text,
-    -- | Xyne user (by email) that tickets closed on creation, such as chatbot
-    -- feedback, are assigned to. 'Nothing' leaves them unassigned.
-    autoClosedAssigneeEmail :: Maybe Text,
     -- | Fallback sender id used on inbound DESK_REPLY webhooks when the payload
     -- omits @replierUserId@. Treated as an opaque @Id User@ — a real dashboard
     -- user row is not required.
