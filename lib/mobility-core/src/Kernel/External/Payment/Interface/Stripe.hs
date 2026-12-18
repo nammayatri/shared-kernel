@@ -363,7 +363,7 @@ createPaymentIntent config req = do
     -- Platform Charge: No cloning, no on_behalf_of
     createPlatformCharge url apiKey CreatePaymentIntentReq {amount = amountInUsd, ..} = do
       let paymentIntentReq = mkPlatformPaymentIntentReq
-      paymentIntentResp <- Stripe.createPaymentIntent url apiKey paymentIntentReq
+      paymentIntentResp <- createPaymentIntentWithIncrementalAuthFallback url apiKey paymentIntentReq
       let paymentIntentId = paymentIntentResp.id
       let clientSecret = paymentIntentResp.client_secret
       let status = paymentIntentResp.status
@@ -398,7 +398,7 @@ createPaymentIntent config req = do
       clonedPMRes <- Stripe.clonePaymentMethod url apiKey reqData.driverAccountId clonePaymentMethodReq
       -- use cloned paymentMethodId to create paymentIntent
       let paymentIntentReq = mkPaymentIntentReq clonedPMRes.id reqData
-      paymentIntentResp <- Stripe.createPaymentIntent url apiKey paymentIntentReq
+      paymentIntentResp <- createPaymentIntentWithIncrementalAuthFallback url apiKey paymentIntentReq
       let paymentIntentId = paymentIntentResp.id
       let clientSecret = paymentIntentResp.client_secret
       let status = paymentIntentResp.status
@@ -422,6 +422,31 @@ createPaymentIntent config req = do
           let metadata = Metadata {order_short_id = Just orderShortId, order_id = Nothing, refunds_id = Nothing}
           let request_incremental_authorization = config.requestIncrementalAuthorization
           Stripe.PaymentIntentReq {amount = amountInCents, ..}
+
+-- | Stripe rejects the intent when the account isn't enabled for incremental authorization
+--   ("if_available" only covers the card), so retry once without it instead of failing the booking.
+createPaymentIntentWithIncrementalAuthFallback ::
+  ( Metrics.CoreMetrics m,
+    EncFlow m r,
+    HasRequestId r,
+    MonadReader r m
+  ) =>
+  BaseUrl ->
+  Text ->
+  Stripe.PaymentIntentReq ->
+  m Stripe.PaymentIntentObject
+createPaymentIntentWithIncrementalAuthFallback url apiKey req
+  | isNothing req.request_incremental_authorization = create req
+  | otherwise =
+    withTryCatch "createPaymentIntent" (create req) >>= \case
+      Right resp -> pure resp
+      Left err -> case fromException @Stripe.StripeError err of
+        Just (Stripe.InvalidRequestError info) -> do
+          logWarning $ "Retrying payment intent without incremental authorization (check requestIncrementalAuthorization in Stripe config): " <> show info
+          create req {Stripe.request_incremental_authorization = Nothing}
+        _ -> throwM err
+  where
+    create = Stripe.createPaymentIntent url apiKey
 
 createSetupIntent ::
   ( Metrics.CoreMetrics m,
