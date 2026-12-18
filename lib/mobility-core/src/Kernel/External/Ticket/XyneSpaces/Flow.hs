@@ -131,7 +131,6 @@ appDeskInboundMultipartAPI url token req filePartsSpec = do
           <> maybe [] (\v -> [Input "externalId" v]) req.externalId
           <> maybe [] (\v -> [Input "senderName" v]) req.senderName
           <> maybe [] (\v -> [Input "senderEmail" v]) req.senderEmail
-          <> maybe [] (\v -> [Input "assignedToEmail" v]) req.assignedToEmail
           -- Multipart flattens the metadata dict into repeated form inputs
           -- using bracket notation (@additionalFormFields[Category]=Dummy@).
           -- This is what Node multipart parsers (multer / formidable /

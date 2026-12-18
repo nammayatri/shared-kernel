@@ -102,10 +102,7 @@ data CreateTicketReq = CreateTicketReq
     -- | Support-bot label (CREATE_TICKET, CLOSED, FEEDBACK_TICKET); Xyne form field.
     xyneBotLabel :: Maybe Text,
     xyneCustomerRating :: Maybe Int,
-    xyneAirportType :: Maybe Text,
-    xyneIsScheduled :: Maybe Bool,
-    -- | Xyne-only: email of the Xyne user the new ticket is assigned to.
-    xyneAssignedToEmail :: Maybe Text
+    xyneAirportType :: Maybe Text
   }
   deriving (Show, Eq, Generic, ToJSON, FromJSON, ToSchema)
 
