@@ -562,11 +562,19 @@ instance ToJSON NavigationManeuver where
 instance ToSchema NavigationManeuver where
   declareNamedSchema = genericDeclareNamedSchema (fromAesonOptions maneuverJsonOptions)
 
-newtype NavigationIntersection = NavigationIntersection
-  { location :: Location
+data NavigationIntersection = NavigationIntersection
+  { location :: Location,
+    -- | OSRM's classes of the road leaving this junction, e.g. @main@ or @toll@: the road tier traffic colours go by.
+    classes :: Maybe [Text]
   }
   deriving stock (Generic, Show, Eq)
-  deriving anyclass (FromJSON, ToJSON, ToSchema)
+  deriving anyclass (FromJSON)
+
+instance ToJSON NavigationIntersection where
+  toJSON = genericToJSON removeNullFields
+
+instance ToSchema NavigationIntersection where
+  declareNamedSchema = genericDeclareNamedSchema (fromAesonOptions removeNullFields)
 
 data NavigationRouteOptions = NavigationRouteOptions
   { -- | The vehicle's heading in degrees, when known. OSRM then starts the route in that direction,

@@ -1,3 +1,4 @@
+{-# LANGUAGE ConstraintKinds #-}
 {-
   Copyright 2022-23, Juspay India Pvt Ltd
 
@@ -14,7 +15,6 @@
 {-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE TemplateHaskell #-}
-{-# LANGUAGE ConstraintKinds #-}
 {-# LANGUAGE UndecidableInstances #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
 {-# OPTIONS_GHC -Wwarn=identities #-}
@@ -23,14 +23,14 @@ module Kernel.Types.Price where
 
 import Control.Lens (over)
 import Data.Aeson
-import Data.Generics.Product.Types (ChGeneric, Children, HasTypesUsing, typesUsing)
 import Data.Fixed (Fixed)
+import Data.Generics.Product.Types (ChGeneric, Children, HasTypesUsing, typesUsing)
 import Data.HashMap.Strict (HashMap)
 import Data.Map.Strict (Map)
+import Data.OpenApi hiding (value)
 import Data.Ratio (Ratio)
 import Data.Scientific (Scientific)
 import Data.Time (Day, DiffTime, TimeZone)
-import Data.OpenApi hiding (value)
 import Database.Beam
 import qualified Database.Beam as B
 import Database.Beam.Backend
