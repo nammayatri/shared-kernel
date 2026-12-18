@@ -66,6 +66,14 @@ getRunInMasterCloudRedisCell = do
   envVal <- lookupEnv "RUN_IN_MASTER_REDIS_CELL"
   pure (fromMaybe False (readMaybe =<< envVal))
 
+getKvMigrationPeerRedis :: (Read port, Num port) => IO (Maybe (String, port))
+getKvMigrationPeerRedis = do
+  mbHost <- lookupEnv "KV_MIGRATION_PEER_REDIS_HOST"
+  mbPort <- lookupEnv "KV_MIGRATION_PEER_REDIS_PORT"
+  pure $ case mbHost of
+    Just host | not (null host) -> Just (host, fromMaybe 6379 (readMaybe =<< mbPort))
+    _ -> Nothing
+
 getRunInMasterLTSRedisCell :: IO Bool
 getRunInMasterLTSRedisCell = do
   envVal <- lookupEnv "RUN_IN_MASTER_LTS_REDIS_CELL"

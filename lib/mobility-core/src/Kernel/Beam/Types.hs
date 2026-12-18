@@ -41,7 +41,8 @@ data KvRedisClouds = KvRedisClouds
   deriving anyclass (ToJSON, FromJSON)
 
 data KvRedisCloudsCfg = KvRedisCloudsCfg
-  { cloudCodes :: [(Int, Text)]
+  { cloudCodes :: [(Int, Text)],
+    migrationPeers :: [Text]
   }
   deriving stock (Generic, Show, Eq)
   deriving anyclass (ToJSON, FromJSON)
