@@ -1058,6 +1058,12 @@ test-suite mobility-core-tests
       DistanceCalculation
       HdfcCbxMapping
       HedisClusterPipeline
+      InMemCache
+      InMemCacheConcurrency
+      InMemCacheEdgeCases
+      InMemCacheFinalRound
+      InMemCacheResilience
+      InMemCacheReviewFixes
       Jose
       KmsSecrets
       MorthV2CryptoTests
