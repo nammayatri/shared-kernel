@@ -108,11 +108,12 @@ convertTo2D geoJSON = do
 
 extractGeometry :: String -> Maybe String
 extractGeometry shapeData =
-  case matchRegex geometryPattern shapeData of
-    Just [value] | not (null value) -> Just value
+  case filter isInsert (lines shapeData) of
+    [row] | Just [value] <- matchRegex geometryPattern row -> Just value
     _ -> Nothing
   where
-    geometryPattern = mkRegex "INSERT INTO .* VALUES \\(.*'(.*)'\\);"
+    isInsert row = take 2 (words row) == ["INSERT", "INTO"]
+    geometryPattern = mkRegex "^[^;]* VALUES \\([^;]*'([^';]+)'\\);[[:space:]]*$"
 
 convertKML :: FilePath -> IO (Either GeometryError String)
 convertKML = convertKMLWith $ \tool args -> readProcess tool args ""
