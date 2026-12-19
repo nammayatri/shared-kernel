@@ -64,13 +64,11 @@ data GeometryError
   | GeometryIOError
   deriving (Eq, Show)
 
--- Inspect the tags before decoding coordinates. A Point has a flat array of
--- numbers, so decoding it directly as a Polygon loses the reason for rejection.
+-- Decoding a Point as a Polygon would turn a bad upload into a 500.
 decodeKMLGeometry :: Value -> Either GeometryError GeoJSON
 decodeKMLGeometry value = do
   kinds <- maybe (Left InvalidGeoJSON) Right $ parseMaybe geometryTypes value
   when (all isNonPolygon kinds) $ Left NoPolygonFound
-  -- The shapefile path requires Polygon features. Never drop part of an upload.
   unless (all (== "Polygon") kinds) $ Left UnsupportedGeometry
   maybe (Left InvalidGeoJSON) convertTo2D $ parseMaybe parseJSON value
   where
@@ -92,7 +90,6 @@ decodeKMLGeometry value = do
           _ -> fail "Unknown GeoJSON geometry type"
         geom .: field >>= withArray "geometry data" (const $ pure kind)
 
--- Reject the whole upload if any position is missing longitude or latitude.
 convertTo2D :: GeoJSON -> Either GeometryError GeoJSON
 convertTo2D geoJSON = do
   when (null $ features geoJSON) $ Left NoPolygonFound
@@ -120,11 +117,9 @@ extractGeometry shapeData =
 convertKML :: FilePath -> IO (Either GeometryError String)
 convertKML = convertKMLWith $ \tool args -> readProcess tool args ""
 
--- Only the command runner is substituted in tests. File handling and validation
--- follow the same path as a real conversion.
 convertKMLWith :: (FilePath -> [String] -> IO String) -> FilePath -> IO (Either GeometryError String)
 convertKMLWith runTool kmlFilePath =
-  -- Keep the intermediate GeoJSON and all shapefile sidecars private to this upload.
+  -- ogr2ogr also writes .dbf and .shx files alongside the .shp.
   catchIOError (withSystemTempDirectory "kml-geometry" convert) (const $ pure $ Left GeometryIOError)
   where
     runStage failure tool args =
@@ -142,8 +137,7 @@ convertKMLWith runTool kmlFilePath =
       sql <- runStage ShapefileToPostGISFailed "shp2pgsql" ["-g", "geom", shpFilePath]
       except $ maybe (Left GeometryExtractionFailed) Right (extractGeometry sql)
 
--- Existing dashboard callers turn missing geometry into an InvalidRequest.
--- Keep infrastructure failures distinct from invalid user input.
+-- Dashboard callers map Nothing to InvalidRequest.
 getGeomFromKML :: (MonadFlow m) => FilePath -> m (Maybe String)
 getGeomFromKML kmlFilePath = do
   result <- L.runIO $ convertKML kmlFilePath
