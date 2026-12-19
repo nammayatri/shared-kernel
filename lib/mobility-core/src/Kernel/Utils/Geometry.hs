@@ -1,8 +1,8 @@
-{-# OPTIONS_GHC -Wwarn=x-partial #-}
-
 module Kernel.Utils.Geometry where
 
+import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT)
 import Data.Aeson (decodeFileStrict', encode)
+import qualified Data.Bifunctor as Bifunctor
 import qualified Data.ByteString.Lazy as BL
 import qualified EulerHS.Language as L
 import Kernel.Prelude
@@ -10,7 +10,8 @@ import Kernel.Types.Error
 import Kernel.Utils.Common
 import Kernel.Utils.JSON
 import System.FilePath ((</>))
-import System.Process (callProcess, readProcess)
+import System.IO.Error (catchIOError, tryIOError)
+import System.Process (readProcess)
 import Text.Regex
 import UnliftIO.Temporary (withSystemTempDirectory)
 
@@ -50,42 +51,75 @@ instance FromJSON GeoJSON where
 instance ToJSON GeoJSON where
   toJSON = genericToJSON stripPrefixUnderscoreIfAny
 
-convertTo2D :: GeoJSON -> GeoJSON
-convertTo2D geoJSON =
-  geoJSON {features = map convertFeature2D $ features geoJSON}
+data GeometryError
+  = InvalidGeoJSON
+  | NoPolygonFound
+  | InvalidCoordinates
+  | KMLToGeoJSONFailed
+  | GeoJSONToShapefileFailed
+  | ShapefileToPostGISFailed
+  | GeometryExtractionFailed
+  | GeometryIOError
+  deriving (Eq, Show)
+
+-- Reject the whole upload if any position is missing longitude or latitude.
+convertTo2D :: GeoJSON -> Either GeometryError GeoJSON
+convertTo2D geoJSON = do
+  when (null $ features geoJSON) $ Left NoPolygonFound
+  features2D <- traverse convertFeature2D (features geoJSON)
+  pure geoJSON {features = features2D}
   where
-    convertFeature2D :: Feature -> Feature
-    convertFeature2D feature =
-      feature {geometry = convertGeometry2D $ geometry feature}
+    convertFeature2D feature = do
+      let geom = geometry feature
+          rings = coordinates geom
+      when (null rings || any null rings) $ Left InvalidCoordinates
+      rings2D <- traverse (traverse convertCoordinate2D) rings
+      pure feature {geometry = geom {coordinates = rings2D}}
 
-    convertGeometry2D :: Geometry -> Geometry
-    convertGeometry2D geometry =
-      geometry {coordinates = map (map convertCoordinate2D) $ coordinates geometry}
-
-    convertCoordinate2D :: [Double] -> [Double]
-    convertCoordinate2D coordinate = [head coordinate, head $ tail coordinate]
+    convertCoordinate2D (lon : lat : _) = Right [lon, lat]
+    convertCoordinate2D _ = Left InvalidCoordinates
 
 extractGeometry :: String -> Maybe String
 extractGeometry shapeData =
   case matchRegex geometryPattern shapeData of
-    Just [geometry] -> Just geometry
+    Just [value] | not (null value) -> Just value
     _ -> Nothing
   where
     geometryPattern = mkRegex "INSERT INTO .* VALUES \\(.*'(.*)'\\);"
 
-getGeomFromKML :: (MonadFlow m) => FilePath -> m (Maybe String)
-getGeomFromKML kmlFilePath = do
+convertKML :: FilePath -> IO (Either GeometryError String)
+convertKML = convertKMLWith $ \tool args -> readProcess tool args ""
+
+-- Only the command runner is substituted in tests. File handling and validation
+-- follow the same path as a real conversion.
+convertKMLWith :: (FilePath -> [String] -> IO String) -> FilePath -> IO (Either GeometryError String)
+convertKMLWith runTool kmlFilePath =
   -- Keep the intermediate GeoJSON and all shapefile sidecars private to this upload.
-  mbSql <- L.runIO $
-    withSystemTempDirectory "kml-geometry" $ \dir -> do
+  catchIOError (withSystemTempDirectory "kml-geometry" convert) (const $ pure $ Left GeometryIOError)
+  where
+    runStage failure tool args =
+      ExceptT $ Bifunctor.first (const failure) <$> tryIOError (runTool tool args)
+
+    convert dir = runExceptT $ do
       let geoJson3DFilePath = dir </> "output_3d.json"
           geoJson2DFilePath = dir </> "output_2d.json"
           shpFilePath = dir </> "output.shp"
-      callProcess "ogr2ogr" ["-f", "GeoJSON", geoJson3DFilePath, kmlFilePath]
-      mbGeoJson <- decodeFileStrict' geoJson3DFilePath
-      forM mbGeoJson $ \geoJson -> do
-        BL.writeFile geoJson2DFilePath (encode $ convertTo2D geoJson)
-        callProcess "ogr2ogr" ["-f", "ESRI Shapefile", shpFilePath, geoJson2DFilePath]
-        readProcess "shp2pgsql" ["-g", "geom", shpFilePath] ""
-  sql <- fromMaybeM (InternalError "Cannot Convert 3D to 2D GeoJSON.") mbSql
-  pure $ extractGeometry sql
+      _ <- runStage KMLToGeoJSONFailed "ogr2ogr" ["-f", "GeoJSON", geoJson3DFilePath, kmlFilePath]
+      mbGeoJson <- liftIO $ decodeFileStrict' geoJson3DFilePath
+      geoJson2D <- except $ maybe (Left InvalidGeoJSON) convertTo2D mbGeoJson
+      liftIO $ BL.writeFile geoJson2DFilePath (encode geoJson2D)
+      _ <- runStage GeoJSONToShapefileFailed "ogr2ogr" ["-f", "ESRI Shapefile", shpFilePath, geoJson2DFilePath]
+      sql <- runStage ShapefileToPostGISFailed "shp2pgsql" ["-g", "geom", shpFilePath]
+      except $ maybe (Left GeometryExtractionFailed) Right (extractGeometry sql)
+
+-- Existing dashboard callers turn missing geometry into an InvalidRequest.
+-- Keep infrastructure failures distinct from invalid user input.
+getGeomFromKML :: (MonadFlow m) => FilePath -> m (Maybe String)
+getGeomFromKML kmlFilePath = do
+  result <- L.runIO $ convertKML kmlFilePath
+  case result of
+    Right value -> pure $ Just value
+    Left InvalidCoordinates -> pure Nothing
+    Left NoPolygonFound -> pure Nothing
+    Left GeometryExtractionFailed -> pure Nothing
+    Left failure -> throwError $ InternalError $ "KML conversion failed: " <> show failure
