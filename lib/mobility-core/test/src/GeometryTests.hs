@@ -1,6 +1,6 @@
 module GeometryTests (geometryTests) where
 
-import Data.Aeson (encode)
+import Data.Aeson (Value, encode, object, (.=))
 import qualified Data.ByteString.Lazy as BL
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Kernel.Prelude
@@ -30,6 +30,22 @@ geometryTests =
       testCase "rejects malformed GeoJSON before running the next tool"
         $ simulate (pure "bad JSON") (const unexpected) unexpected
         >>= (@?= Left InvalidGeoJSON),
+      testCase "a Point from ogr2ogr is valid GeoJSON with no polygon"
+        $ reject [point] NoPolygonFound,
+      testCase "a LineString has no polygon"
+        $ reject [shape "LineString" [[77, 12], [78, 13]]] NoPolygonFound,
+      testCase "a MultiLineString has polygon-shaped coordinates but no polygon"
+        $ reject [toJSON $ Geometry "MultiLineString" [[[77, 12], [78, 13]]]] NoPolygonFound,
+      testCase "rejects a mixed upload instead of silently dropping the Point"
+        $ reject [point, toJSON $ Geometry "Polygon" [[[77, 12], [78, 12], [78, 13], [77, 12]]]] UnsupportedGeometry,
+      testCase "a missing geometry type is malformed converter output"
+        $ reject [object ["coordinates" .= ([77, 12] :: [Int])]] InvalidGeoJSON,
+      testCase "a Point missing its coordinates is malformed converter output"
+        $ reject [object ["type" .= ("Point" :: Text)]] InvalidGeoJSON,
+      testCase "an unknown geometry tag is malformed converter output"
+        $ reject [shape "Unknown" []] InvalidGeoJSON,
+      testCase "a malformed Polygon does not become a missing polygon"
+        $ reject [shape "Polygon" [[77, 12]]] InvalidGeoJSON,
       testCase "invalid coordinates stop the conversion before shapefile creation"
         $ simulate (pure $ encode $ polygon [[[77]]]) (const unexpected) unexpected
         >>= (@?= Left InvalidCoordinates),
@@ -58,6 +74,14 @@ geometryTests =
           Nothing -> assertFailure "expected the converter to run"
     ]
   where
+    point = object ["type" .= ("Point" :: Text), "coordinates" .= ([77, 12] :: [Int])]
+    shape :: Text -> [[Int]] -> Value
+    shape kind coords = object ["type" .= kind, "coordinates" .= coords]
+    reject :: [Value] -> GeometryError -> Assertion
+    reject shapes failure = do
+      let feature geom = object ["type" .= ("Feature" :: Text), "geometry" .= geom]
+          collection = object ["type" .= ("FeatureCollection" :: Text), "features" .= map feature shapes]
+      simulate (pure $ encode collection) (const unexpected) unexpected >>= (@?= Left failure)
     polygon rings = GeoJSON "FeatureCollection" [Feature "Feature" (Geometry "Polygon" rings)]
     sample altitude =
       polygon
