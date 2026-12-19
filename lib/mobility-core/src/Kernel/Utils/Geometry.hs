@@ -2,18 +2,17 @@
 
 module Kernel.Utils.Geometry where
 
-import Data.Aeson (decode, encode)
+import Data.Aeson (decodeFileStrict', encode)
 import qualified Data.ByteString.Lazy as BL
-import qualified Data.Text as T
 import qualified EulerHS.Language as L
 import Kernel.Prelude
 import Kernel.Types.Error
 import Kernel.Utils.Common
 import Kernel.Utils.JSON
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getCurrentDirectory, removeDirectoryRecursive)
 import System.FilePath ((</>))
-import System.Process
+import System.Process (callProcess, readProcess)
 import Text.Regex
+import UnliftIO.Temporary (withSystemTempDirectory)
 
 data Geometry = Geometry
   { _type :: String,
@@ -76,37 +75,17 @@ extractGeometry shapeData =
 
 getGeomFromKML :: (MonadFlow m) => FilePath -> m (Maybe String)
 getGeomFromKML kmlFilePath = do
-  currentDir <- L.runIO $ getCurrentDirectory
-  logInfo $ "Current Directory : " <> T.pack currentDir
-  let tempDirPath = currentDir </> "temp"
-      geoJson3DFilePath = tempDirPath </> "output_3d.json"
-      geoJson2DFilePath = tempDirPath </> "output_2d.json"
-      shpFilePath = tempDirPath </> "output.shp"
-      sqlFilePath = tempDirPath </> "output.sql"
-  void $
-    L.runIO $ do
-      void $ removeDirectoryRecursiveIfExists tempDirPath
-      void $ createDirectoryIfMissing True tempDirPath
-  let kmlToGeoJson3D = "ogr2ogr -f GeoJSON " ++ geoJson3DFilePath ++ " " ++ kmlFilePath
-      geoJsonToShp = "ogr2ogr -f \"ESRI Shapefile\" " ++ shpFilePath ++ " " ++ geoJson2DFilePath
-      shpToPgsql = "shp2pgsql -g geom " ++ shpFilePath ++ " > " ++ sqlFilePath
-  _ <- L.runIO $ callCommand kmlToGeoJson3D
-  geoJson2D <-
-    maybe
-      (throwError $ InternalError "Cannot Convert 3D to 2D GeoJSON.")
-      (return . Just . convertTo2D)
-      =<< decode <$> (L.runIO $ BL.readFile geoJson3DFilePath)
-  void $
-    L.runIO $ do
-      void $ BL.writeFile geoJson2DFilePath (encode geoJson2D)
-      void $ callCommand geoJsonToShp
-      void $ callCommand shpToPgsql
-  sqlFile <- L.runIO $ readFile sqlFilePath
-  logInfo $ "SQL Geometry Output : " <> T.pack sqlFile
-  _ <- L.runIO $ removeDirectoryRecursiveIfExists tempDirPath
-  return $ extractGeometry sqlFile
-  where
-    removeDirectoryRecursiveIfExists :: FilePath -> IO ()
-    removeDirectoryRecursiveIfExists path = do
-      exists <- doesDirectoryExist path
-      when exists $ removeDirectoryRecursive path
+  -- Keep the intermediate GeoJSON and all shapefile sidecars private to this upload.
+  mbSql <- L.runIO $
+    withSystemTempDirectory "kml-geometry" $ \dir -> do
+      let geoJson3DFilePath = dir </> "output_3d.json"
+          geoJson2DFilePath = dir </> "output_2d.json"
+          shpFilePath = dir </> "output.shp"
+      callProcess "ogr2ogr" ["-f", "GeoJSON", geoJson3DFilePath, kmlFilePath]
+      mbGeoJson <- decodeFileStrict' geoJson3DFilePath
+      forM mbGeoJson $ \geoJson -> do
+        BL.writeFile geoJson2DFilePath (encode $ convertTo2D geoJson)
+        callProcess "ogr2ogr" ["-f", "ESRI Shapefile", shpFilePath, geoJson2DFilePath]
+        readProcess "shp2pgsql" ["-g", "geom", shpFilePath] ""
+  sql <- fromMaybeM (InternalError "Cannot Convert 3D to 2D GeoJSON.") mbSql
+  pure $ extractGeometry sql
