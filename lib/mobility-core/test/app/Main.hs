@@ -21,6 +21,7 @@ import DistanceCalculation
 import EulerHS.Prelude
 import HdfcCbxMapping (hdfcCbxMappingTests)
 import HedisClusterPipeline (hedisClusterPipelineTests)
+import InMemCache (inMemCacheTests)
 import Jose (joseTests)
 import KmsSecrets (kmsSecretsTests)
 import MorthV2CryptoTests (morthV2CryptoTests)
@@ -33,6 +34,7 @@ import SettlementEmail
 import SignatureAuth
 import SlidingWindowLimiter
 import SnippetsCheck (snippetsCheckTests)
+import qualified System.Environment as Env
 import Test.Tasty
 import Version
 import XyneSpacesTypes
@@ -43,7 +45,12 @@ main = defaultMain =<< specs
 specs :: IO TestTree
 specs = do
   redisClusterTests <- hedisClusterPipelineTests
-  return $ testGroup "Tests" [unitTests, redisClusterTests]
+  -- The in-memory cache tests are timing-heavy: storms, cancels, wait limits of tens of
+  -- milliseconds. On a throttled or busy machine, such as a nix builder, their timing
+  -- assumptions fail, so they run only when INMEM_CACHE_TESTS is set and a package build
+  -- skips them. Each is capped at 2 minutes, so a starved run fails instead of hanging.
+  runInMemTests <- isJust <$> Env.lookupEnv "INMEM_CACHE_TESTS"
+  return $ testGroup "Tests" ([unitTests] <> [inMemTests | runInMemTests] <> [redisClusterTests])
   where
     unitTests =
       testGroup
@@ -68,3 +75,8 @@ specs = do
           osrmNavigationRouteTests,
           osrmRoadTierTrafficTests
         ]
+    inMemTests =
+      localOption (mkTimeout 120000000) $
+        testGroup
+          "In-memory cache (INMEM_CACHE_TESTS)"
+          [inMemCacheTests]
