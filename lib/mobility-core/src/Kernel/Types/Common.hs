@@ -79,7 +79,16 @@ data Tables = Tables
     tablesForExactPaging :: Maybe [Text],
     drainerTtlConfigs :: Maybe (HM.HashMap Text Integer),
     enableFindAllForMultiCloud :: Maybe Bool,
-    tablesForCriticalStream :: Maybe [Text]
+    tablesForCriticalStream :: Maybe [Text],
+    kvEnabledTablesWithCondition :: Maybe (HM.HashMap Text KvTableCondition)
+  }
+  deriving (Generic, Show, ToJSON, FromJSON, FromDhall)
+
+data KvTableCondition = KvTableCondition
+  { tableTtl :: Maybe Integer,
+    tableCloudCodePriority :: Maybe Bool,
+    tableFallbackNeeded :: Maybe Bool,
+    tableListLocalFirst :: Maybe Bool
   }
   deriving (Generic, Show, ToJSON, FromJSON, FromDhall)
 
@@ -100,7 +109,8 @@ defaultTableData =
       tablesForExactPaging = Nothing,
       drainerTtlConfigs = Nothing,
       enableFindAllForMultiCloud = Nothing,
-      tablesForCriticalStream = Nothing
+      tablesForCriticalStream = Nothing,
+      kvEnabledTablesWithCondition = Nothing
     }
 
 data KvCloudConfig = KvCloudConfig

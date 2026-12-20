@@ -126,6 +126,8 @@ meshConfig =
       kvRedisClouds = [],
       kvRedisCloudFallback = False,
       multiCloudReadEnabled = False,
+      kvCloudCodeRouting = True,
+      kvListLocalFirst = False,
       redisTtl = 18000,
       kvHardKilled = True,
       cerealEnabled = False,
@@ -278,11 +280,16 @@ setMeshConfigWithTables modelName mSchema meshConfig' tables' = do
             then pure meshConfig' {ecRedisDBStream = redisStream}
             else do
               cloudConfig <- getKvCloudConfig schema
-              let redisTtl' = HM.lookupDefault meshConfig'.redisTtl modelName tables'.kvTablesTtl
+              let mbTableCondition = maybe (Just (KvTableCondition Nothing Nothing Nothing Nothing)) (HM.lookup modelName) tables'.kvEnabledTablesWithCondition
+                  redisTtl' = fromMaybe (HM.lookupDefault meshConfig'.redisTtl modelName tables'.kvTablesTtl) (mbTableCondition >>= (.tableTtl))
                   tableShardModRange' = HM.lookupDefault (0, tables'.defaultShardMod) modelName tables'.tableShardModRange
                   redisKeyPrefix' = HM.lookupDefault meshConfig'.redisKeyPrefix modelName tables'.tableRedisKeyPrefix
                   recacheEnabled = modelName `elem` fromMaybe [] tables'.tablesForRecacheFind
                   exactPagingEnabled' = modelName `elem` fromMaybe [] tables'.tablesForExactPaging
+                  peersReadable = isJust mbTableCondition && kvMultiCloudReadEnabledFor cloudConfig.kvMultiCloudReadClouds
+                  cloudCodeRouting' = peersReadable && maybe False (fromMaybe True . (.tableCloudCodePriority)) mbTableCondition
+                  fallbackOn = peersReadable && kvCloudFallbackEnabledFor cloudConfig.kvCloudFallbackClouds && maybe False (fromMaybe True . (.tableFallbackNeeded)) mbTableCondition
+                  listLocalFirst' = maybe False (fromMaybe False . (.tableListLocalFirst)) mbTableCondition
               pure
                 meshConfig'
                   { meshEnabled = True,
@@ -291,8 +298,10 @@ setMeshConfigWithTables modelName mSchema meshConfig' tables' = do
                     redisTtl = redisTtl',
                     tableShardModRange = tableShardModRange',
                     redisKeyPrefix = redisKeyPrefix',
-                    kvRedisCloudFallback = kvCloudFallbackEnabledFor cloudConfig.kvCloudFallbackClouds,
-                    multiCloudReadEnabled = kvMultiCloudReadEnabledFor cloudConfig.kvMultiCloudReadClouds,
+                    kvRedisCloudFallback = fallbackOn,
+                    multiCloudReadEnabled = cloudCodeRouting' || fallbackOn,
+                    kvCloudCodeRouting = cloudCodeRouting',
+                    kvListLocalFirst = listLocalFirst',
                     recacheFindEnabled = recacheEnabled,
                     exactPagingEnabled = exactPagingEnabled'
                   }
@@ -319,8 +328,11 @@ setMeshConfigForFindAll modelName mSchema meshConfig' = do
   tables' <- getTablesOption
   baseMeshConfig <- setMeshConfigWithTables modelName mSchema meshConfig' tables'
   isMultiCloudEnabled <- L.getOptionLocal MultiCloudEnabled
-  let findAllMultiCloudOn = baseMeshConfig.multiCloudReadEnabled || fromMaybe False isMultiCloudEnabled
-  withKvRedisClouds baseMeshConfig {multiCloudReadEnabled = findAllMultiCloudOn}
+  let runInMultiCloudOn = fromMaybe False isMultiCloudEnabled
+      findAllCfg
+        | runInMultiCloudOn = baseMeshConfig {multiCloudReadEnabled = True, kvRedisCloudFallback = True, kvCloudCodeRouting = False, kvListLocalFirst = False}
+        | otherwise = baseMeshConfig
+  withKvRedisClouds findAllCfg
 
 withKvRedisClouds :: L.MonadFlow m => MeshConfig -> m MeshConfig
 withKvRedisClouds cfg = do
