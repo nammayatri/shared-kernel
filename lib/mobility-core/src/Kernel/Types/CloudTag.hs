@@ -3,10 +3,12 @@ module Kernel.Types.CloudTag
     localCloudCode,
     kvCloudFallbackEnabledFor,
     kvMultiCloudReadEnabledFor,
+    kvCloudDigitReadEnabledFor,
     tagLocalGuid,
     cloudCodeOfId,
     tagLocalShortId,
     cloudCodeOfShortId,
+    taggedShortIdLength,
   )
 where
 
@@ -21,6 +23,9 @@ kvCloudFallbackEnabledFor = maybe False localCloudListed
 kvMultiCloudReadEnabledFor :: Maybe [Text] -> Bool
 kvMultiCloudReadEnabledFor = maybe False localCloudListed
 
+kvCloudDigitReadEnabledFor :: Maybe [Text] -> Bool
+kvCloudDigitReadEnabledFor = maybe True localCloudListed
+
 localCloudListed :: [Text] -> Bool
 localCloudListed clouds = maybe False (`elem` mapMaybe (cloudNameToCode . T.unpack) clouds) localCloudCode
 
@@ -30,16 +35,13 @@ tagLocalGuid guid = maybe guid (`tagGuidWithCloud` guid) localCloudCode
 cloudCodeOfId :: Text -> Maybe Int
 cloudCodeOfId = cloudCodeOfGuid
 
--- | A short id keeps its length: the last character becomes the local cloud's digit.
 tagLocalShortId :: Text -> Text
-tagLocalShortId shortId
-  | T.null shortId = shortId
-  | otherwise = maybe shortId (\code -> T.dropEnd 1 shortId <> T.singleton (intToDigit code)) localCloudCode
+tagLocalShortId shortId = maybe shortId (\code -> shortId <> T.singleton (intToDigit code)) localCloudCode
 
--- | The cloud digit a short id ends with. Short ids made before tagging end in any character,
--- so a digit here is only a hint for those.
+taggedShortIdLength :: Int
+taggedShortIdLength = 11
+
 cloudCodeOfShortId :: Text -> Maybe Int
 cloudCodeOfShortId shortId
-  | T.null shortId = Nothing
-  | isDigit (T.last shortId) = Just (digitToInt (T.last shortId))
+  | T.length shortId == taggedShortIdLength && isDigit (T.last shortId) = Just (digitToInt (T.last shortId))
   | otherwise = Nothing
