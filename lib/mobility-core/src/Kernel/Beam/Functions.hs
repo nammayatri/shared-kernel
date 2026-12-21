@@ -74,7 +74,7 @@ import qualified Kernel.Storage.Beam.SystemConfigs as BeamSC
 import qualified Kernel.Storage.InMem as IM
 import qualified Kernel.Tools.ARTUtils as A
 import Kernel.Types.CacheFlow (CacheFlow)
-import Kernel.Types.CloudTag (kvCloudFallbackEnabledFor, kvMultiCloudReadEnabledFor)
+import Kernel.Types.CloudTag (kvCloudDigitReadEnabledFor, kvCloudFallbackEnabledFor, kvMultiCloudReadEnabledFor)
 import Kernel.Types.Common
 import Kernel.Types.Error
 import Kernel.Utils.Error.Throwing (throwError)
@@ -243,7 +243,8 @@ getKvCloudConfig :: (EsqDBFlow m r, HasCallStack) => Text -> m KvCloudConfig
 getKvCloudConfig schema = do
   isDashboard <- inDashboardDb
   IM.withInMemCache ["kv_cloud_configs", schema, show isDashboard] 3600 $ do
-    let allOff = KvCloudConfig Nothing Nothing
+    let allOff = KvCloudConfig Nothing Nothing Nothing
+        unreadable = KvCloudConfig Nothing Nothing (Just [])
     result <-
       withTryCatch "getKvCloudConfig" $ do
         conn <- getMasterBeamConfig
@@ -258,13 +259,13 @@ getKvCloudConfig schema = do
     case result of
       Left err -> do
         logError $ "Could not read system config kv_cloud_configs: " <> show err
-        pure allOff
+        pure unreadable
       Right Nothing -> pure allOff
       Right (Just raw) -> case decodeFromText' @KvCloudConfig (Just raw) of
         Just cloudConfig -> pure cloudConfig
         Nothing -> do
           logError "Invalid system config kv_cloud_configs"
-          pure allOff
+          pure unreadable
 
 -- | Resolve schema, enforce 'allowedSchema', then merge KV/Redis settings from @tables'@.
 -- Schema check lives only here — callers pass an already-loaded 'Tables' so it is fetched once.
@@ -286,9 +287,11 @@ setMeshConfigWithTables modelName mSchema meshConfig' tables' = do
                   redisKeyPrefix' = HM.lookupDefault meshConfig'.redisKeyPrefix modelName tables'.tableRedisKeyPrefix
                   recacheEnabled = modelName `elem` fromMaybe [] tables'.tablesForRecacheFind
                   exactPagingEnabled' = modelName `elem` fromMaybe [] tables'.tablesForExactPaging
-                  peersReadable = isJust mbTableCondition && (perTableConfigured || kvMultiCloudReadEnabledFor cloudConfig.kvMultiCloudReadClouds)
-                  cloudCodeRouting' = peersReadable && maybe False (fromMaybe True . (.tableCloudCodePriority)) mbTableCondition
-                  fallbackOn = peersReadable && (perTableConfigured || kvCloudFallbackEnabledFor cloudConfig.kvCloudFallbackClouds) && maybe False (fromMaybe True . (.tableFallbackNeeded)) mbTableCondition
+                  listReadsBothClouds = isJust mbTableCondition && (perTableConfigured || kvMultiCloudReadEnabledFor cloudConfig.kvMultiCloudReadClouds)
+                  cloudCodeRouting'
+                    | perTableConfigured = kvCloudDigitReadEnabledFor cloudConfig.kvCloudDigitReadClouds && maybe False (fromMaybe True . (.tableCloudCodePriority)) mbTableCondition
+                    | otherwise = kvMultiCloudReadEnabledFor cloudConfig.kvMultiCloudReadClouds
+                  fallbackOn = kvCloudFallbackEnabledFor cloudConfig.kvCloudFallbackClouds && (not perTableConfigured || maybe False (fromMaybe False . (.tableFallbackNeeded)) mbTableCondition)
               pure
                 meshConfig'
                   { meshEnabled = True,
@@ -298,7 +301,7 @@ setMeshConfigWithTables modelName mSchema meshConfig' tables' = do
                     tableShardModRange = tableShardModRange',
                     redisKeyPrefix = redisKeyPrefix',
                     kvRedisCloudFallback = fallbackOn,
-                    multiCloudReadEnabled = cloudCodeRouting' || fallbackOn,
+                    multiCloudReadEnabled = listReadsBothClouds,
                     kvCloudCodeRouting = cloudCodeRouting',
                     recacheFindEnabled = recacheEnabled,
                     exactPagingEnabled = exactPagingEnabled'
