@@ -119,6 +119,7 @@ createTicket config req = do
             externalId = req.xyneExternalId,
             senderName = req.xyneSenderName <|> req.name,
             senderEmail = Nothing,
+            assignedToEmail = req.xyneAssignedToEmail,
             additionalFormFields = if Map.null metadata then Nothing else Just metadata
           }
   -- One-time diagnostic: echo the exact JSON we hand to servant so we can
@@ -172,6 +173,7 @@ updateTicket config req = do
             externalId = req.xyneExternalId,
             senderName = mbSenderName,
             senderEmail = Nothing,
+            assignedToEmail = Nothing,
             -- Updates carry only the chat comment for now; the metadata side
             -- panel was populated at create time and Xyne persists it against
             -- the threadId.
@@ -513,7 +515,8 @@ buildCreateMetadata IT.CreateTicketReq {..} =
         phoneNo >>= nonEmpty "Customer Phone Number",
         xyneBotLabel >>= nonEmpty "Bot Label",
         (\rating -> ("Customer Rating", T.pack $ show rating)) <$> xyneCustomerRating,
-        xyneAirportType >>= nonEmpty "Airport Type"
+        xyneAirportType >>= nonEmpty "Airport Type",
+        (\scheduled -> ("Is Scheduled", if scheduled then "true" else "false")) <$> xyneIsScheduled
       ]
         <> maybe [] rideFields rideDescription
         <> mediaField mediaFiles
