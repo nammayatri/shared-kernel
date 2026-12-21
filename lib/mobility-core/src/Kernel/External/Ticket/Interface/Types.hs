@@ -19,6 +19,7 @@ module Kernel.External.Ticket.Interface.Types
   )
 where
 
+import qualified Data.Map.Strict as Map
 import Deriving.Aeson
 import Kernel.External.Ticket.Kapture.Config as Kapture
 import Kernel.External.Ticket.Kapture.Types as Reexport (Classification (..), GetTicketReq (..), GetTicketResp (..), GetTicketStatusResp (..), KaptureCustomerReq (..), KaptureCustomerResp (..), KaptureEncryptionReq (..), KaptureEncryptionResp (..), KapturePullTicketReq (..), KapturePullTicketResp (..), PullAdditionalDetails (..), RideIdObject (..), SearchTicketByIdReq (..), TicketSummary (..), TicketTaskDetails (..), TicketType (..))
@@ -103,7 +104,9 @@ data CreateTicketReq = CreateTicketReq
     xyneBotLabel :: Maybe Text,
     xyneCustomerRating :: Maybe Int,
     xyneAirportType :: Maybe Text,
-    xyneIsScheduled :: Maybe Bool,
+    -- | Xyne-only: more form fields for the new ticket, label to value. A label
+    -- given here replaces the same label built from the fields above.
+    xyneFormFields :: Maybe (Map.Map Text Text),
     -- | Xyne-only: email of the Xyne user the new ticket is assigned to.
     xyneAssignedToEmail :: Maybe Text
   }
