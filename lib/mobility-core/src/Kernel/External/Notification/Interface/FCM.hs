@@ -241,6 +241,7 @@ interfaceCategoryToFCMNotificationType = \case
   Interface.DEMAND_HOTSPOT_NUDGE -> FCM.DEMAND_HOTSPOT_NUDGE
   Interface.EARLY_RIDE_END_SAFETY_CHECK -> FCM.EARLY_RIDE_END_SAFETY_CHECK
   Interface.BUS_REMINDER -> FCM.BUS_REMINDER
+  Interface.FAV_BUS_ARRIVING -> FCM.FAV_BUS_ARRIVING
 
 interfaceShowNotificationToFCMShowNotification :: Interface.ShowNotification -> FCM.FCMShowNotification
 interfaceShowNotificationToFCMShowNotification = \case

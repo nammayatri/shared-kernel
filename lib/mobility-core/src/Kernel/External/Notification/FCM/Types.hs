@@ -224,6 +224,7 @@ data FCMNotificationType
   | DEMAND_HOTSPOT_NUDGE
   | EARLY_RIDE_END_SAFETY_CHECK
   | BUS_REMINDER
+  | FAV_BUS_ARRIVING
   deriving (Show, Eq, Read, Ord, Generic, ToJSON, FromJSON, ToJSONKey, FromJSONKey)
   deriving (PrettyShow) via Showable FCMNotificationType
 
