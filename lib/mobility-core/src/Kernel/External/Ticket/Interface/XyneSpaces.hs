@@ -49,6 +49,7 @@ module Kernel.External.Ticket.Interface.XyneSpaces
     updateTicket,
     updateTicketStatus,
     updateTicketCsat,
+    buildCreateMetadata,
     listTickets,
     getTicket,
     getTicketConversation,
@@ -507,7 +508,7 @@ buildUpdateSubject req =
 -- ballooning.
 buildCreateMetadata :: IT.CreateTicketReq -> Map.Map Text Text
 buildCreateMetadata IT.CreateTicketReq {..} =
-  Map.fromList $
+  Map.union (Map.mapMaybeWithKey (\k v -> snd <$> nonEmpty k v) (fromMaybe Map.empty xyneFormFields)) . Map.fromList $
     catMaybes $
       [ nonEmpty "Category" category,
         subCategory >>= nonEmpty "Sub Category",
@@ -515,8 +516,7 @@ buildCreateMetadata IT.CreateTicketReq {..} =
         phoneNo >>= nonEmpty "Customer Phone Number",
         xyneBotLabel >>= nonEmpty "Bot Label",
         (\rating -> ("Customer Rating", T.pack $ show rating)) <$> xyneCustomerRating,
-        xyneAirportType >>= nonEmpty "Airport Type",
-        (\scheduled -> ("Is Scheduled", if scheduled then "true" else "false")) <$> xyneIsScheduled
+        xyneAirportType >>= nonEmpty "Airport Type"
       ]
         <> maybe [] rideFields rideDescription
         <> mediaField mediaFiles
