@@ -87,8 +87,7 @@ data Tables = Tables
 data KvTableCondition = KvTableCondition
   { tableTtl :: Maybe Integer,
     tableCloudCodePriority :: Maybe Bool,
-    tableFallbackNeeded :: Maybe Bool,
-    tableListLocalFirst :: Maybe Bool
+    tableFallbackNeeded :: Maybe Bool
   }
   deriving (Generic, Show, ToJSON, FromJSON, FromDhall)
 
