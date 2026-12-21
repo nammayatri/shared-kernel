@@ -76,6 +76,8 @@ type SchedulerProducerStageMetric = P.Vector P.Label2 P.Counter
 
 type ProducerErrorMetric = P.Vector P.Label2 P.Counter
 
+type RedisMigrationErrorMetric = P.Vector P.Label4 P.Counter
+
 type GenericCounter = P.Vector P.Label1 P.Counter
 
 type SystemConfigsFailedCounter = P.Vector P.Label1 P.Counter
@@ -137,6 +139,7 @@ class CoreMetrics m where
   addSchedulerProducerStageCount :: Text -> Int -> m ()
 
   incrementProducerError :: Text -> m ()
+  incrementRedisMigrationErrorCounter :: Text -> Text -> Text -> m ()
   incrementGenericMetrics :: Text -> m ()
   incrementConfigPilotSuccessCounter :: Text -> m ()
   incrementConfigPilotFailureCounter :: Text -> m ()
@@ -170,6 +173,7 @@ data CoreMetricsContainer = CoreMetricsContainer
     schedulerJobLifecycleCounter :: SchedulerJobLifecycleMetric,
     schedulerProducerStageCounter :: SchedulerProducerStageMetric,
     producerError :: ProducerErrorMetric,
+    redisMigrationErrorCounter :: RedisMigrationErrorMetric,
     genericCounter :: GenericCounter,
     systemConfigsFailedCounter :: SystemConfigsFailedCounter,
     configPilotSuccessCounter :: ConfigPilotCounter,
@@ -208,6 +212,7 @@ registerCoreMetricsContainer = do
   schedulerJobLifecycleCounter <- registerSchedulerJobLifecycleCounter
   schedulerProducerStageCounter <- registerSchedulerProducerStageCounter
   producerError <- registerProducerErrorMetric
+  redisMigrationErrorCounter <- registerRedisMigrationErrorMetric
   genericCounter <- registerGenericCounter
   systemConfigsFailedCounter <- registerSystemConfigsFailedCounter
   configPilotSuccessCounter <- registerConfigPilotSuccessCounter
@@ -381,6 +386,14 @@ registerProducerErrorMetric =
       P.counter info
   where
     info = P.Info "producer_error_counter" ""
+
+registerRedisMigrationErrorMetric :: IO RedisMigrationErrorMetric
+registerRedisMigrationErrorMetric =
+  P.register $
+    P.vector ("operation", "store", "kind", "version") $
+      P.counter info
+  where
+    info = P.Info "redis_migration_error_counter" "Redis migration failures by operation, store (primary/secondary/both) and kind (write/read/sync_check/copy/align/claim/release/marker/refused/skipped_write/drift)"
 
 registerGenericCounter :: IO GenericCounter
 registerGenericCounter =

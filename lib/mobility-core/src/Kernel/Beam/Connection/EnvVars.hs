@@ -5,6 +5,18 @@ import qualified Data.Text as T
 import EulerHS.Prelude
 import System.Environment (lookupEnv)
 
+data RedisMigrationStep = MigrationStepA | MigrationStepB
+  deriving (Eq, Show)
+
+getRedisMigrationStep :: IO RedisMigrationStep
+getRedisMigrationStep = do
+  envVal <- lookupEnv "REDIS_MIGRATION_STEP"
+  case map toUpper <$> envVal of
+    Just "A" -> pure MigrationStepA
+    Just "B" -> pure MigrationStepB
+    Nothing -> fail "REDIS_MIGRATION_STEP must be set to A or B when hedisMigrationStage is on"
+    Just other -> fail $ "Invalid REDIS_MIGRATION_STEP " <> other <> ", expected A or B"
+
 postgresConnectionName :: IO Text
 postgresConnectionName = T.pack . fromMaybe "postgres" <$> lookupEnv "POSTGRES_CONNECTION_NAME"
 
@@ -65,6 +77,14 @@ getRunInMasterCloudRedisCell :: IO Bool
 getRunInMasterCloudRedisCell = do
   envVal <- lookupEnv "RUN_IN_MASTER_REDIS_CELL"
   pure (fromMaybe False (readMaybe =<< envVal))
+
+getKvMigrationPeerRedis :: (Read port, Num port) => IO (Maybe (String, port))
+getKvMigrationPeerRedis = do
+  mbHost <- lookupEnv "KV_MIGRATION_PEER_REDIS_HOST"
+  mbPort <- lookupEnv "KV_MIGRATION_PEER_REDIS_PORT"
+  pure $ case mbHost of
+    Just host | not (null host) -> Just (host, fromMaybe 6379 (readMaybe =<< mbPort))
+    _ -> Nothing
 
 getRunInMasterLTSRedisCell :: IO Bool
 getRunInMasterLTSRedisCell = do

@@ -76,6 +76,7 @@ instance Metrics.CoreMetrics TestM where
   incrementSchedulerFailureCounter _ = pure ()
   incrementSchedulerJobDisabledCounter _ = pure ()
   incrementSchedulerJobLifecycleCounter _ _ _ = pure ()
+  incrementRedisMigrationErrorCounter _ _ _ = pure ()
   addSchedulerProducerStageCount _ _ = pure ()
   incrementGenericMetrics _ = pure ()
   incrementConfigPilotSuccessCounter _ = pure ()

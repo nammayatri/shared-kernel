@@ -17,6 +17,7 @@ module Kernel.Storage.Hedis.Config where
 import qualified Control.Monad.Catch as C
 import Data.Word (Word16)
 import qualified Database.Redis as Redis
+import Kernel.Beam.Connection.EnvVars (RedisMigrationStep (..), getRedisMigrationStep)
 import Kernel.Prelude
 import Kernel.Tools.Metrics.CoreMetrics
 import Kernel.Types.Forkable (PeerFork)
@@ -68,9 +69,16 @@ data HedisCloudCfg = HedisCloudCfg
 
 data HedisEnv = HedisEnv
   { hedisConnection :: Redis.Connection,
-    keyModifier :: KeyModifierFunc
+    keyModifier :: KeyModifierFunc,
+    isMigrationSecondary :: Bool,
+    runningOnMigrationSecondary :: Bool,
+    secondaryIsNewRedis :: Bool,
+    storeAddress :: Text
   }
   deriving (Generic)
+
+hedisStoreAddress :: HedisCfg -> Text
+hedisStoreAddress cfg = toText cfg.connectHost <> ":" <> show cfg.connectPort <> "/" <> show cfg.connectDatabase
 
 defaultHedisCfg :: HedisCfg
 defaultHedisCfg =
@@ -94,7 +102,11 @@ connectHedisCluster cfg keyModifier = do
   return $
     HedisEnv
       { hedisConnection = conn,
-        keyModifier = keyModifier
+        keyModifier = keyModifier,
+        isMigrationSecondary = False,
+        runningOnMigrationSecondary = False,
+        secondaryIsNewRedis = False,
+        storeAddress = hedisStoreAddress cfg
       }
   where
     connectInfo :: Redis.ConnectInfo
@@ -150,7 +162,11 @@ connectHedis cfg keyModifier = do
   return $
     HedisEnv
       { hedisConnection = conn,
-        keyModifier = keyModifier
+        keyModifier = keyModifier,
+        isMigrationSecondary = False,
+        runningOnMigrationSecondary = False,
+        secondaryIsNewRedis = False,
+        storeAddress = hedisStoreAddress cfg
       }
   where
     connectInfo :: Redis.ConnectInfo
@@ -164,6 +180,13 @@ connectHedis cfg keyModifier = do
           Redis.connectMaxIdleTime = cfg.connectMaxIdleTime,
           Redis.connectTimeout = cfg.connectTimeout
         }
+
+connectHedisMigrationSecondary :: Bool -> HedisCfg -> KeyModifierFunc -> IO HedisEnv
+connectHedisMigrationSecondary migrating cfg keyModifier
+  | migrating = do
+    step <- getRedisMigrationStep
+    (\env -> env {isMigrationSecondary = True, secondaryIsNewRedis = step == MigrationStepA}) <$> connectHedisCluster cfg keyModifier
+  | otherwise = connectHedis cfg keyModifier
 
 disconnectHedis :: HedisEnv -> IO ()
 disconnectHedis HedisEnv {..} =
