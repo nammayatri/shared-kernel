@@ -22,6 +22,7 @@ import DistanceCalculation
 import EulerHS.Prelude
 import HdfcCbxMapping (hdfcCbxMappingTests)
 import HedisClusterPipeline (hedisClusterPipelineTests)
+import IOProfilerTests (ioProfilerTests)
 import Jose (joseTests)
 import KmsSecrets (kmsSecretsTests)
 import MorthV2CryptoTests (morthV2CryptoTests)
@@ -68,5 +69,6 @@ specs = do
           kmsSecretsTests,
           multiModalVehicleTypeTests,
           osrmNavigationRouteTests,
-          osrmRoadTierTrafficTests
+          osrmRoadTierTrafficTests,
+          ioProfilerTests
         ]

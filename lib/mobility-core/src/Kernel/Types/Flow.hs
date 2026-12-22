@@ -11,16 +11,20 @@
 
   General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
 -}
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
 
 module Kernel.Types.Flow (FlowR, runFlowR, HasFlowHandlerR, logRequestIdForFork) where
 
+import Control.Concurrent (myThreadId)
+import qualified Control.Monad.Catch as C
 import Control.Monad.IO.Unlift
 import Data.Aeson
 import Data.Default.Class
 import qualified Data.Map.Strict as M
+import qualified EulerHS.Extra.IOProfile as EIOP
 import qualified EulerHS.Interpreters as I
 import qualified EulerHS.Language as L
 import EulerHS.Prelude
@@ -32,6 +36,7 @@ import Kernel.Storage.Beam.SystemConfigs
 import Kernel.Storage.Esqueleto.Config
 import Kernel.Storage.Hedis.Config
 import Kernel.Tools.ARTUtils (ArtData (..), HasARTFlow, pushToKafka)
+import qualified Kernel.Tools.IOProfiler as IOP
 import qualified Kernel.Tools.Metrics.CoreMetrics as Metrics
 import Kernel.Tools.Metrics.CoreMetrics.Types
 import Kernel.Types.CacheFlow
@@ -210,6 +215,27 @@ instance MonadIO (FlowR r) where
 instance {-# OVERLAPPABLE #-} IOLogging.HasLog r => Log (FlowR r) where
   logOutput = IOLogging.logOutputImplementation
   withLogTag lc (FlowR flowR) = FlowR $ IOLogging.withLogTagImplementation lc flowR
+  withIOProfileChecked kind op target isOk action =
+    asks (.loggerEnv.ioProfiler) >>= \case
+      Nothing -> action
+      Just profiler -> do
+        t0 <- liftIO IOP.nowMs
+        -- Profiling must not break the call it watches: anything that goes wrong while recording (redaction,
+        -- hashing) is dropped here. The event is built lazily and only when the profiler has room for it;
+        -- 'mkEvent' makes it strict, so it holds the redacted text, not the result, the target or the ThreadId.
+        let record success = liftIO . void . tryAny $ do
+              t1 <- IOP.nowMs
+              tid <- myThreadId
+              IOP.recordIOEventWith profiler "logical" kind t0 t1 $
+                IOP.mkEvent "logical" kind op (IOP.redactTarget kind target) t0 t1 (IOP.threadLabel tid) Nothing success
+        -- A call that throws is recorded as failed (ok = false), then the exception goes on as before.
+        -- 'onException' here is safe-exceptions' (via EulerHS.Prelude), which also runs for asynchronous
+        -- exceptions (a killed or timed-out request); 'C.onException' (exceptions) would not, because Flow's
+        -- catch is interpreted with safe-exceptions' 'catch'.
+        res <- action `onException` record False
+        let !success = isOk res
+        record success
+        pure res
 
 instance MonadTime (FlowR r) where
   getCurrentTime = liftIO getCurrentTime
@@ -255,11 +281,12 @@ instance MonadMonitor (FlowR r) where
 instance MonadGuid (FlowR r) where
   generateGUIDText = FlowR (tagLocalGuid <$> L.generateGUID)
 
-instance (Log (FlowR r), Metrics.CoreMetrics (FlowR r)) => PeerFork (FlowR r) where
+instance (Log (FlowR r), Metrics.CoreMetrics (FlowR r), HasField "loggerEnv" r IOLogging.LoggerEnv) => PeerFork (FlowR r) where
   forkPeer tag action = do
     seedLocalOptions <- carryForkLocalOptions
     newLocalOptions <- newMVar mempty
-    awaitable <- FlowR $ ReaderT $ L.forkFlow' tag . L.withModifiedRuntime (refreshLocalOptions newLocalOptions) . runReaderT (unFlowR $ Metrics.withForkCounters tag "awaitable_fork" (seedLocalOptions >> handlePeerForkExc tag action))
+    guardFork <- profileFork tag
+    awaitable <- FlowR $ ReaderT $ L.forkFlow' tag . L.withModifiedRuntime (refreshLocalOptions newLocalOptions) . runReaderT (unFlowR $ guardFork (Metrics.withForkCounters tag "awaitable_fork" (seedLocalOptions >> handlePeerForkExc tag action)))
     pure (either (Left . show) Right <$> L.await Nothing awaitable)
 
 handlePeerForkExc :: (Log (FlowR r), Metrics.CoreMetrics (FlowR r)) => Text -> FlowR r a -> FlowR r a
@@ -276,18 +303,21 @@ instance (Log (FlowR r), Metrics.CoreMetrics (FlowR r), HasARTFlow r) => Forkabl
   fork tag f = withLogTag ("Fork " <> tag) $ do
     seedLocalOptions <- carryForkLocalOptions
     newLocalOptions <- newMVar mempty
+    guardFork <- profileFork tag
     -- logRequestIdForFork tag
-    FlowR $ ReaderT $ L.forkFlow tag . L.withModifiedRuntime (refreshLocalOptions newLocalOptions) . runReaderT (unFlowR $ Metrics.withForkCounters tag "fork" (seedLocalOptions >> handleForkExecution tag f))
+    FlowR $ ReaderT $ L.forkFlow tag . L.withModifiedRuntime (refreshLocalOptions newLocalOptions) . runReaderT (unFlowR $ guardFork (Metrics.withForkCounters tag "fork" (seedLocalOptions >> handleForkExecution tag f)))
 
   forkMultiple tagAndFunction = do
     seedLocalOptions <- carryForkLocalOptions
     newLocalOptions <- newMVar mempty
-    FlowR $ ReaderT $ L.forkFlow "multiple-Forks" . L.withModifiedRuntime (refreshLocalOptions newLocalOptions) . runReaderT (unFlowR $ Metrics.withForkCounters "multiple-Forks" "fork_multiple" (seedLocalOptions >> handleForkExecutionMultiple tagAndFunction))
+    guardFork <- profileFork "multiple-Forks"
+    FlowR $ ReaderT $ L.forkFlow "multiple-Forks" . L.withModifiedRuntime (refreshLocalOptions newLocalOptions) . runReaderT (unFlowR $ guardFork (Metrics.withForkCounters "multiple-Forks" "fork_multiple" (seedLocalOptions >> handleForkExecutionMultiple tagAndFunction)))
 
   awaitableFork tag f = do
     seedLocalOptions <- carryForkLocalOptions
     newLocalOptions <- newMVar mempty
-    FlowR $ ReaderT $ L.forkFlow' tag . L.withModifiedRuntime (refreshLocalOptions newLocalOptions) . runReaderT (unFlowR $ Metrics.withForkCounters tag "awaitable_fork" (seedLocalOptions >> handleExc f))
+    guardFork <- profileFork tag
+    FlowR $ ReaderT $ L.forkFlow' tag . L.withModifiedRuntime (refreshLocalOptions newLocalOptions) . runReaderT (unFlowR $ guardFork (Metrics.withForkCounters tag "awaitable_fork" (seedLocalOptions >> handleExc f)))
     where
       handleExc f' = do
         res <- try f'
@@ -343,3 +373,31 @@ carryForkLocalOptions = do
   pure $ do
     maybe (pure ()) (L.setOptionLocal KBT.TxnIdKey) mTxnId
     maybe (pure ()) (L.setOptionLocal KBT.ConfigVersionKey) mConfigVersion
+
+-- | With an IO profiler on the request: counts the fork as running (so the profile is only closed once
+-- it ends) and returns a wrapper to put around the WHOLE body of the forked thread, outside the fork
+-- metrics and the local-option seeding. Call in the parent; apply the returned function in the child.
+-- The wrapper gives the child its own copy of the profiler's sink (the child starts with empty local
+-- options), records the fork's start with the parent thread, and releases the count in a 'finally', so the
+-- count is released even if something before the user's action throws. With no profiler it is 'id' and
+-- nothing else runs (in particular no local-option read).
+-- If the parent itself fails between counting the fork and starting it, the count is never released: the
+-- profile is then closed by the 30 s timer after the response.
+profileFork :: HasField "loggerEnv" r IOLogging.LoggerEnv => Text -> FlowR r (FlowR r a -> FlowR r a)
+profileFork tag =
+  asks (.loggerEnv.ioProfiler) >>= \case
+    Nothing -> pure (\action -> action)
+    Just profiler -> do
+      parentTid <- liftIO myThreadId
+      let !parentLabel = IOP.threadLabel parentTid
+      liftIO $ IOP.forkStarted profiler
+      pure $ \child ->
+        ( do
+            L.setOptionLocal EIOP.IOProfileSinkKey (IOP.profilerSink profiler)
+            tid <- liftIO myThreadId
+            now <- liftIO IOP.nowMs
+            liftIO . IOP.recordIOEvent profiler $
+              IOP.mkEvent "meta" "fork" "start" tag now now (IOP.threadLabel tid) (Just parentLabel) True
+            child
+        )
+          `C.finally` liftIO (IOP.forkFinished profiler)
