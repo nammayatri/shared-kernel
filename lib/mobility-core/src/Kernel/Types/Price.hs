@@ -266,7 +266,7 @@ getAccuracy :: Currency -> Int
 getAccuracy INR = 0
 getAccuracy USD = 2
 getAccuracy EUR = 2
-getAccuracy JOD = 3
+getAccuracy JOD = 2
 
 roundAmountByCurrency :: Currency -> HighPrecMoney -> HighPrecMoney
 roundAmountByCurrency currency amount = roundHighPrecMoney @HighPrecMoney (getAccuracy currency) amount
