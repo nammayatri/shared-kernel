@@ -100,9 +100,11 @@ data CreateTicketReq = CreateTicketReq
     xyneSenderName :: Maybe Text,
     -- | Xyne-only dedup key for the first message on the thread. Ignored by Zendesk/Kapture.
     xyneExternalId :: Maybe Text,
-    -- | Support-bot label (CREATE_TICKET, CLOSED, FEEDBACK_TICKET); Xyne form field.
+    -- | Deprecated: pass a "Bot Label" entry in 'xyneFormFields'. To be removed.
     xyneBotLabel :: Maybe Text,
+    -- | Deprecated: pass a "Customer Rating" entry in 'xyneFormFields'. To be removed.
     xyneCustomerRating :: Maybe Int,
+    -- | Deprecated: pass an "Airport Type" entry in 'xyneFormFields'. To be removed.
     xyneAirportType :: Maybe Text,
     -- | Xyne-only: more form fields for the new ticket, label to value. A label
     -- given here replaces the same label built from the fields above.
