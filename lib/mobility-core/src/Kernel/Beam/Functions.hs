@@ -128,6 +128,7 @@ meshConfig =
       kvRedisCloudFallback = False,
       multiCloudReadEnabled = False,
       kvCloudCodeRouting = True,
+      kvCloudCodeWrite = False,
       redisTtl = 18000,
       kvHardKilled = True,
       cerealEnabled = False,
@@ -304,6 +305,7 @@ setMeshConfigWithTables modelName mSchema meshConfig' tables' = do
                     kvRedisCloudFallback = fallbackOn,
                     multiCloudReadEnabled = listReadsBothClouds,
                     kvCloudCodeRouting = cloudCodeRouting',
+                    kvCloudCodeWrite = perTableConfigured && cloudCodeRouting',
                     recacheFindEnabled = recacheEnabled,
                     exactPagingEnabled = exactPagingEnabled'
                   }
