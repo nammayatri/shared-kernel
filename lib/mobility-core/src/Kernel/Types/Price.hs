@@ -116,9 +116,6 @@ newtype HighPrecMoneyItem = HighPrecMoneyItem
   deriving stock (Generic)
   deriving newtype (Show, Read, Num, Real, Fractional, RealFrac, Ord, Eq, PrettyShow, FromJSON)
 
-instance ToJSON HighPrecMoneyItem where
-  toJSON = toJSON . getHighPrecMoneyItem . roundItemAmount
-
 instance ToSchema HighPrecMoneyItem where
   declareNamedSchema _ = do
     aSchema <- declareSchema (Proxy :: Proxy Double)
@@ -297,6 +294,9 @@ maxItemAccuracy = 2
 
 roundItemAmount :: HighPrecMoneyItem -> HighPrecMoneyItem
 roundItemAmount = HighPrecMoneyItem . roundHighPrecMoney @HighPrecMoney maxItemAccuracy . getHighPrecMoneyItem
+
+instance ToJSON HighPrecMoneyItem where
+  toJSON = toJSON . getHighPrecMoneyItem . roundItemAmount
 
 roundAmountByCurrency :: Currency -> HighPrecMoney -> HighPrecMoney
 roundAmountByCurrency currency amount = roundHighPrecMoney @HighPrecMoney (getAccuracy currency) amount
