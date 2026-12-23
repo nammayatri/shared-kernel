@@ -202,7 +202,9 @@ convertRouteToRouteInfo mbTrafficCfg osrmRouteRoutes =
             snappedWaypoints = map (\steps -> getLatLong $ head steps.geometry.coordinates) (head osrmRouteRoutes.legs).steps,
             boundingBox = Nothing,
             routeToken = Nothing,
-            trafficSegments = mkTrafficSegments mbTrafficCfg osrmRouteRoutes.legs
+            trafficSegments = mkTrafficSegments mbTrafficCfg osrmRouteRoutes.legs,
+            legDurations = Just $ map (Seconds . double2Int . (.duration)) osrmRouteRoutes.legs,
+            legDistances = Just $ map (Meters . double2Int . (.distance)) osrmRouteRoutes.legs
           }
 
 data ClassifiedSegment = ClassifiedSegment

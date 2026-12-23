@@ -120,7 +120,9 @@ data RouteInfo = RouteInfo
     snappedWaypoints :: [LatLong],
     points :: [LatLong],
     routeToken :: Maybe Text,
-    trafficSegments :: Maybe [RouteTrafficSegment]
+    trafficSegments :: Maybe [RouteTrafficSegment],
+    legDurations :: Maybe [Seconds],
+    legDistances :: Maybe [Meters]
   }
   deriving (Generic, ToJSON, FromJSON, ToSchema, Show, Eq, Ord)
 
