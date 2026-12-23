@@ -26,6 +26,7 @@ import Kernel.Prelude as Common (everyPossibleVariant, foldWIndex, identity, sho
 import Kernel.Types.ActorInfo as Common
 import Kernel.Types.Beckn.Ack as Common
 import Kernel.Types.CacheFlow as Common
+import Kernel.Types.CloudTag (tagLocalShortId)
 import Kernel.Types.Common as Common
 import Kernel.Types.Error (GenericError (InternalError))
 import Kernel.Types.Error.BaseError.HTTPError as Common
@@ -43,7 +44,7 @@ import Kernel.Utils.Time as Common
 import qualified Test.RandomStrings as RS
 
 generateShortId :: MonadFlow m => m (ShortId a)
-generateShortId = ShortId . T.pack <$> liftIO (RS.randomString (RS.onlyAlphaNum RS.randomASCII) 10)
+generateShortId = ShortId . tagLocalShortId . T.pack <$> liftIO (RS.randomString (RS.onlyAlphaNum RS.randomASCII) 10)
 
 generateOTPCode :: MonadFlow m => m Text
 generateOTPCode =

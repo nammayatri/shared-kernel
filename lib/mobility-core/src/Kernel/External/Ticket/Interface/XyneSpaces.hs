@@ -49,6 +49,7 @@ module Kernel.External.Ticket.Interface.XyneSpaces
     updateTicket,
     updateTicketStatus,
     updateTicketCsat,
+    buildCreateMetadata,
     listTickets,
     getTicket,
     getTicketConversation,
@@ -119,6 +120,7 @@ createTicket config req = do
             externalId = req.xyneExternalId,
             senderName = req.xyneSenderName <|> req.name,
             senderEmail = Nothing,
+            assignedToEmail = req.xyneAssignedToEmail,
             additionalFormFields = if Map.null metadata then Nothing else Just metadata
           }
   -- One-time diagnostic: echo the exact JSON we hand to servant so we can
@@ -172,6 +174,7 @@ updateTicket config req = do
             externalId = req.xyneExternalId,
             senderName = mbSenderName,
             senderEmail = Nothing,
+            assignedToEmail = Nothing,
             -- Updates carry only the chat comment for now; the metadata side
             -- panel was populated at create time and Xyne persists it against
             -- the threadId.
@@ -505,7 +508,7 @@ buildUpdateSubject req =
 -- ballooning.
 buildCreateMetadata :: IT.CreateTicketReq -> Map.Map Text Text
 buildCreateMetadata IT.CreateTicketReq {..} =
-  Map.fromList $
+  Map.union (Map.mapMaybeWithKey (\k v -> snd <$> nonEmpty k v) (fromMaybe Map.empty xyneFormFields)) . Map.fromList $
     catMaybes $
       [ nonEmpty "Category" category,
         subCategory >>= nonEmpty "Sub Category",

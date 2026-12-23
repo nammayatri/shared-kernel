@@ -781,12 +781,13 @@ navigationRouteResp tollsAvoided followsSearchRoute OsrmNavigationRouteResp {cod
 -- Map matching for guide points: where on the road network a sequence of points lies, and the hint for each.
 -- Separate from 'MatchAPI', which snap-to-road uses to measure a trip and asks for the matched route itself.
 
--- | OSRM's match endpoint, asked only where each point landed (no route geometry or steps).
+-- | OSRM's match endpoint, asked only where each point landed (no route geometry or steps). The points go as
+-- 'Polyline6Points', as for 'NavigationMatchAPI': it is called with the same points, up to 400 of them.
 type MatchedPointsAPI =
   "match"
     :> "v1"
     :> Capture "profile" OSRMProfile
-    :> Capture "coordinates" PointsList
+    :> Capture "coordinates" Polyline6Points
     :> MandatoryQueryParam "overview" Text
     :> MandatoryQueryParam "gaps" Text
     :> MandatoryQueryParam "radiuses" Text
@@ -846,7 +847,7 @@ getOsrmMatchedPoints entityId merchantCityId osrmUrl travelMode radiusMeters poi
   rsp <-
     callAPI
       osrmUrl
-      (eulerClient (toOSRMProfile travelMode) (PointsList points) "false" "ignore" radiuses)
+      (eulerClient (toOSRMProfile travelMode) (Polyline6Points points) "false" "ignore" radiuses)
       "osrm-matched-points"
       (Proxy @MatchedPointsAPI)
   fork "Logging external API Call of OsrmMatchedPointsAPI OSRM" $

@@ -53,6 +53,7 @@ import Data.Aeson
 import Data.Default.Class
 import qualified Data.HashMap.Strict as HM
 import qualified Data.Serialize as Serialize
+import qualified Data.Text as T
 import Database.Beam hiding (timestamp)
 import qualified Database.Beam as B
 import Database.Beam.MySQL ()
@@ -74,7 +75,7 @@ import qualified Kernel.Storage.Beam.SystemConfigs as BeamSC
 import qualified Kernel.Storage.InMem as IM
 import qualified Kernel.Tools.ARTUtils as A
 import Kernel.Types.CacheFlow (CacheFlow)
-import Kernel.Types.CloudTag (kvCloudFallbackEnabledFor, kvMultiCloudReadEnabledFor)
+import Kernel.Types.CloudTag (kvCloudDigitReadEnabledFor, kvCloudFallbackEnabledFor, kvMultiCloudReadEnabledFor)
 import Kernel.Types.Common
 import Kernel.Types.Error
 import Kernel.Utils.Error.Throwing (throwError)
@@ -126,7 +127,7 @@ meshConfig =
       kvRedisClouds = [],
       kvRedisCloudFallback = False,
       multiCloudReadEnabled = False,
-      kvCloudCodeRouting = False,
+      kvCloudCodeRouting = True,
       kvCloudCodeWrite = False,
       redisTtl = 18000,
       kvHardKilled = True,
@@ -244,7 +245,8 @@ getKvCloudConfig :: (EsqDBFlow m r, HasCallStack) => Text -> m KvCloudConfig
 getKvCloudConfig schema = do
   isDashboard <- inDashboardDb
   IM.withInMemCache ["kv_cloud_configs", schema, show isDashboard] 3600 $ do
-    let allOff = KvCloudConfig Nothing Nothing
+    let allOff = KvCloudConfig Nothing Nothing Nothing
+        unreadable = KvCloudConfig Nothing Nothing (Just [])
     result <-
       withTryCatch "getKvCloudConfig" $ do
         conn <- getMasterBeamConfig
@@ -259,13 +261,13 @@ getKvCloudConfig schema = do
     case result of
       Left err -> do
         logError $ "Could not read system config kv_cloud_configs: " <> show err
-        pure allOff
+        pure unreadable
       Right Nothing -> pure allOff
       Right (Just raw) -> case decodeFromText' @KvCloudConfig (Just raw) of
         Just cloudConfig -> pure cloudConfig
         Nothing -> do
           logError "Invalid system config kv_cloud_configs"
-          pure allOff
+          pure unreadable
 
 -- | Resolve schema, enforce 'allowedSchema', then merge KV/Redis settings from @tables'@.
 -- Schema check lives only here — callers pass an already-loaded 'Tables' so it is fetched once.
@@ -280,11 +282,18 @@ setMeshConfigWithTables modelName mSchema meshConfig' tables' = do
             then pure meshConfig' {ecRedisDBStream = redisStream}
             else do
               cloudConfig <- getKvCloudConfig schema
-              let redisTtl' = HM.lookupDefault meshConfig'.redisTtl modelName tables'.kvTablesTtl
+              let perTableConfigured = isJust tables'.kvEnabledTablesWithCondition
+                  mbTableCondition = maybe (Just (KvTableCondition Nothing Nothing Nothing)) (HM.lookup modelName) tables'.kvEnabledTablesWithCondition
+                  redisTtl' = fromMaybe (HM.lookupDefault meshConfig'.redisTtl modelName tables'.kvTablesTtl) (mbTableCondition >>= (.tableTtl))
                   tableShardModRange' = HM.lookupDefault (0, tables'.defaultShardMod) modelName tables'.tableShardModRange
                   redisKeyPrefix' = HM.lookupDefault meshConfig'.redisKeyPrefix modelName tables'.tableRedisKeyPrefix
                   recacheEnabled = modelName `elem` fromMaybe [] tables'.tablesForRecacheFind
                   exactPagingEnabled' = modelName `elem` fromMaybe [] tables'.tablesForExactPaging
+                  listReadsBothClouds = isJust mbTableCondition && (perTableConfigured || kvMultiCloudReadEnabledFor cloudConfig.kvMultiCloudReadClouds)
+                  cloudCodeRouting'
+                    | perTableConfigured = kvCloudDigitReadEnabledFor cloudConfig.kvCloudDigitReadClouds && maybe False (fromMaybe True . (.tableCloudCodePriority)) mbTableCondition
+                    | otherwise = kvMultiCloudReadEnabledFor cloudConfig.kvMultiCloudReadClouds
+                  fallbackOn = kvCloudFallbackEnabledFor cloudConfig.kvCloudFallbackClouds && (not perTableConfigured || maybe False (fromMaybe False . (.tableFallbackNeeded)) mbTableCondition)
               pure
                 meshConfig'
                   { meshEnabled = True,
@@ -293,8 +302,10 @@ setMeshConfigWithTables modelName mSchema meshConfig' tables' = do
                     redisTtl = redisTtl',
                     tableShardModRange = tableShardModRange',
                     redisKeyPrefix = redisKeyPrefix',
-                    kvRedisCloudFallback = kvCloudFallbackEnabledFor cloudConfig.kvCloudFallbackClouds,
-                    multiCloudReadEnabled = kvMultiCloudReadEnabledFor cloudConfig.kvMultiCloudReadClouds,
+                    kvRedisCloudFallback = fallbackOn,
+                    multiCloudReadEnabled = listReadsBothClouds,
+                    kvCloudCodeRouting = cloudCodeRouting',
+                    kvCloudCodeWrite = perTableConfigured && cloudCodeRouting',
                     recacheFindEnabled = recacheEnabled,
                     exactPagingEnabled = exactPagingEnabled'
                   }
@@ -564,6 +575,14 @@ findAllWithKVAndConditionalDB where' orderBy = withUpdatedMeshConfig (Proxy @tab
 -- | Redis-first find-all for an IN list over one key column. Postgres is queried only for the
 -- requested keys with no live KV row, instead of on every call as 'findAllWithKV' does.
 -- A key with a live KV row is taken as complete, so use it where the clause returns at most one row per key.
+--
+-- IMPORTANT (for humans and AI assistants): query on the table's PRIMARY KEY fields ONLY.
+--   * The clause (and the clause built by @mkWhere@) must constrain every primary key field of the table.
+--   * Never use a secondary key field (e.g. mobileNumberHash) in it; that can silently miss rows that exist only in Postgres.
+--   * @rowKey@ must be the primary key column that the IN list is over.
+--   * Extra filters on plain, non-key columns are allowed.
+-- A clause that breaks this rule throws an 'InternalError' at runtime (see 'primaryKeyOnlyViolation').
+-- For any other kind of lookup use 'findAllWithKV' instead.
 findAllWithKVInBatch ::
   forall table m r a.
   ( BeamTableFlow table m,
@@ -580,11 +599,35 @@ findAllWithKVInBatch ::
   ([Text] -> Where Postgres table) ->
   m [a]
 findAllWithKVInBatch where' rowKey keys mkWhere = withUpdatedMeshConfigForFindAll (Proxy @table) $ \updatedMeshConfig -> do
+  whenJust (primaryKeyOnlyViolation @table (where' : [mkWhere keys])) $ \missing ->
+    throwError . InternalError $
+      "findAllWithKVInBatch on " <> modelTableName @table <> " must query on the primary key only (no secondary keys): " <> missing
   dbConf' <- getReadDBConfigInternal (modelTableName @table)
   result <- KV.findAllWithKVInBatchConnector dbConf' updatedMeshConfig where' rowKey keys mkWhere
   case result of
     Right res -> fromTTypeRows (modelTableName @table) fromTType' res
     Left err -> throwError $ InternalError $ show err
+
+primaryKeyOnlyViolation ::
+  forall table.
+  (Model Postgres table, MeshMeta Postgres table, KVConnector (table Identity)) =>
+  [Where Postgres table] ->
+  Maybe Text
+primaryKeyOnlyViolation clauses =
+  listToMaybe
+    [ reason
+      | clause <- clauses,
+        combo <- getFieldsAndValuesFromClause (meshModelTableEntityDescriptor @table @Postgres) (And clause),
+        let fields = map fst combo
+            missing = filter (`notElem` fields) primaryFields
+            secondary = filter (\f -> HM.lookup f keyFlags == Just False) fields
+            reason =
+              "missing primary key field(s) [" <> T.intercalate ", " missing <> "], secondary key field(s) used [" <> T.intercalate ", " secondary <> "]",
+        not (null missing) || not (null secondary) || null primaryFields
+    ]
+  where
+    keyFlags = keyMap @(table Identity)
+    primaryFields = [f | (f, True) <- HM.toList keyFlags]
 
 findAllFromKvRedis ::
   forall table m r a.
