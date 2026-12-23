@@ -248,7 +248,7 @@ incrementByValueImpl mbTimeStamp val getOutOfWindowKey getStoredResultKey getWin
       bid = periodBucketId periodType utcTime
       isToday = bid == periodBucketId periodType now
   Redis.whenWithLockRedis (makeCachingLockKey key) 10 . void $ cacheTheCounts now val getOutOfWindowKey getStoredResultKey getWindowKey key swo
-  void $ Redis.incrby finalKey val
+  void $ Redis.incrby Redis.ApproxCounter finalKey val
   Redis.expire finalKey $ fromIntegral expirationTime
   unless isToday $
     Redis.withWaitAndLockRedis (mkReadLockKey key) 10 5000 $
@@ -311,7 +311,7 @@ decrementByValueImpl mbTimeStamp val getOutOfWindowKey getStoredResultKey getWin
       bid = periodBucketId periodType utcTime
       isToday = bid == periodBucketId periodType now
   Redis.whenWithLockRedis (makeCachingLockKey key) 10 . void $ cacheTheCounts now (-1 * val) getOutOfWindowKey getStoredResultKey getWindowKey key swo
-  void $ Redis.decrby finalKey val
+  void $ Redis.decrby Redis.ApproxCounter finalKey val
   Redis.expire finalKey $ fromIntegral expirationTime
   unless isToday $
     Redis.withWaitAndLockRedis (mkReadLockKey key) 10 5000 $

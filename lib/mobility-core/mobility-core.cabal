@@ -1063,6 +1063,7 @@ test-suite mobility-core-tests
       GeometryTests
       HdfcCbxMapping
       HedisClusterPipeline
+      InMemCache
       Jose
       KmsSecrets
       MorthV2CryptoTests

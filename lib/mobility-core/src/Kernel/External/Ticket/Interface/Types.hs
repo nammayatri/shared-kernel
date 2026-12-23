@@ -19,6 +19,7 @@ module Kernel.External.Ticket.Interface.Types
   )
 where
 
+import qualified Data.Map.Strict as Map
 import Deriving.Aeson
 import Kernel.External.Ticket.Kapture.Config as Kapture
 import Kernel.External.Ticket.Kapture.Types as Reexport (Classification (..), GetTicketReq (..), GetTicketResp (..), GetTicketStatusResp (..), KaptureCustomerReq (..), KaptureCustomerResp (..), KaptureEncryptionReq (..), KaptureEncryptionResp (..), KapturePullTicketReq (..), KapturePullTicketResp (..), PullAdditionalDetails (..), RideIdObject (..), SearchTicketByIdReq (..), TicketSummary (..), TicketTaskDetails (..), TicketType (..))
@@ -99,10 +100,17 @@ data CreateTicketReq = CreateTicketReq
     xyneSenderName :: Maybe Text,
     -- | Xyne-only dedup key for the first message on the thread. Ignored by Zendesk/Kapture.
     xyneExternalId :: Maybe Text,
-    -- | Support-bot label (CREATE_TICKET, CLOSED, FEEDBACK_TICKET); Xyne form field.
+    -- | Deprecated: pass a "Bot Label" entry in 'xyneFormFields'. To be removed.
     xyneBotLabel :: Maybe Text,
+    -- | Deprecated: pass a "Customer Rating" entry in 'xyneFormFields'. To be removed.
     xyneCustomerRating :: Maybe Int,
-    xyneAirportType :: Maybe Text
+    -- | Deprecated: pass an "Airport Type" entry in 'xyneFormFields'. To be removed.
+    xyneAirportType :: Maybe Text,
+    -- | Xyne-only: more form fields for the new ticket, label to value. A label
+    -- given here replaces the same label built from the fields above.
+    xyneFormFields :: Maybe (Map.Map Text Text),
+    -- | Xyne-only: email of the Xyne user the new ticket is assigned to.
+    xyneAssignedToEmail :: Maybe Text
   }
   deriving (Show, Eq, Generic, ToJSON, FromJSON, ToSchema)
 

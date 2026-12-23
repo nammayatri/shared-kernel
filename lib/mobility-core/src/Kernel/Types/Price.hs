@@ -110,6 +110,17 @@ instance ToSchema HighPrecMoney where
 
 $(mkHttpInstancesForEnum ''HighPrecMoney)
 
+newtype HighPrecMoneyItem = HighPrecMoneyItem
+  { getHighPrecMoneyItem :: HighPrecMoney
+  }
+  deriving stock (Generic)
+  deriving newtype (Show, Read, Num, Real, Fractional, RealFrac, Ord, Eq, PrettyShow, FromJSON)
+
+instance ToSchema HighPrecMoneyItem where
+  declareNamedSchema _ = do
+    aSchema <- declareSchema (Proxy :: Proxy Double)
+    return $ NamedSchema (Just "HighPrecMoneyItem") aSchema
+
 data Currency = INR | USD | EUR | JOD
   deriving stock (Generic, Show, Read, Eq, Ord)
   deriving anyclass (ToJSON, FromJSON, ToSchema, ToParamSchema)
@@ -190,6 +201,16 @@ instance ToJSON PriceAPIEntity where
         "currency" .= currency
       ]
 
+data PriceItemAPIEntity = PriceItemAPIEntity
+  { amount :: HighPrecMoneyItem,
+    currency :: Currency
+  }
+  deriving stock (Generic, Show, Read, Eq, Ord)
+  deriving anyclass (ToJSON, FromJSON, ToSchema)
+
+mkPriceItemAPIEntity :: Price -> PriceItemAPIEntity
+mkPriceItemAPIEntity Price {amount, currency} = PriceItemAPIEntity {amount = HighPrecMoneyItem amount, currency}
+
 mkPriceAPIEntity :: Price -> PriceAPIEntity
 mkPriceAPIEntity Price {..} = PriceAPIEntity {..}
 
@@ -266,7 +287,16 @@ getAccuracy :: Currency -> Int
 getAccuracy INR = 0
 getAccuracy USD = 2
 getAccuracy EUR = 2
-getAccuracy JOD = 3
+getAccuracy JOD = 2
+
+maxItemAccuracy :: Int
+maxItemAccuracy = 2
+
+roundItemAmount :: HighPrecMoneyItem -> HighPrecMoneyItem
+roundItemAmount = HighPrecMoneyItem . roundHighPrecMoney @HighPrecMoney maxItemAccuracy . getHighPrecMoneyItem
+
+instance ToJSON HighPrecMoneyItem where
+  toJSON = toJSON . getHighPrecMoneyItem . roundItemAmount
 
 roundAmountByCurrency :: Currency -> HighPrecMoney -> HighPrecMoney
 roundAmountByCurrency currency amount = roundHighPrecMoney @HighPrecMoney (getAccuracy currency) amount
@@ -287,15 +317,18 @@ type family PriceChildren a where
   PriceChildren (Fixed e) = '[]
   PriceChildren (Ratio a) = '[]
   PriceChildren Value = '[]
+  PriceChildren HighPrecMoneyItem = '[]
   PriceChildren Text = '[]
   PriceChildren (HashMap k v) = '[]
   PriceChildren (Map k v) = '[]
   PriceChildren a = Children ChGeneric a
 
-type HasPriceFields s = HasTypesUsing ChPrice s s HighPrecMoney HighPrecMoney
+type HasPriceFields s = (HasTypesUsing ChPrice s s HighPrecMoney HighPrecMoney, HasTypesUsing ChPrice s s HighPrecMoneyItem HighPrecMoneyItem)
 
 roundPriceByCurrency :: HasPriceFields s => Currency -> s -> s
-roundPriceByCurrency currency = over (typesUsing @ChPrice @HighPrecMoney) (roundAmountByCurrency currency)
+roundPriceByCurrency currency =
+  over (typesUsing @ChPrice @HighPrecMoneyItem) roundItemAmount
+    . over (typesUsing @ChPrice @HighPrecMoney) (roundAmountByCurrency currency)
 
 roundHighPrecMoney :: forall a. Fractional a => Int -> HighPrecMoney -> a
 roundHighPrecMoney accuracy amount =

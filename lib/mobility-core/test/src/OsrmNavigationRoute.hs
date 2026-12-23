@@ -16,6 +16,7 @@ module OsrmNavigationRoute where
 
 import Data.Aeson ((.=))
 import qualified Data.Aeson as A
+import qualified Data.Text as T
 import EulerHS.Prelude
 import Kernel.External.Maps.OSRM.RoadsClient
   ( Location (..),
@@ -337,6 +338,19 @@ navigationMatchSendsPolyline6 =
     toUrlPiece (Polyline6Points [LatLong 12.971599 77.594563, LatLong 12.9716 77.594564])
       @?= "polyline6(}cvvWe{~~rCAA)"
 
+-- | 400 points of a long trip, with the float noise the quote's thinned points carry (e.g. 12.936340000000001), as
+-- both the navigation match and the matched-points call send them.
+longTripPoints :: [LatLong]
+longTripPoints = [LatLong (12.93538 + fromIntegral i * 0.000661 + 1.0e-15) (77.61337 + fromIntegral i * 0.000253 - 1.0e-14) | i <- [0 .. 399 :: Int]]
+
+polyline6FitsTheUrlLimit :: TestTree
+polyline6FitsTheUrlLimit =
+  testCase "400 points as polyline6, with one radius each, stay well under the OSRM proxy's 8 KB request line" $ do
+    let coordinates = toUrlPiece (Polyline6Points longTripPoints)
+        radiuses = T.intercalate "%3B" (replicate (length longTripPoints) "20")
+    assertBool ("polyline6 coordinates take " <> show (T.length coordinates) <> " characters") (T.length coordinates < 4000)
+    assertBool "coordinates and radiuses together are under 8 KB" (T.length coordinates + T.length radiuses < 8192)
+
 osrmNavigationRouteTests :: TestTree
 osrmNavigationRouteTests =
   testGroup
@@ -359,5 +373,6 @@ osrmNavigationRouteTests =
       readsNavigationMatch,
       navigationMatchStopsOnlyAtTheEnds,
       navigationMatchRefusals,
-      navigationMatchSendsPolyline6
+      navigationMatchSendsPolyline6,
+      polyline6FitsTheUrlLimit
     ]

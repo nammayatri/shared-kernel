@@ -326,6 +326,24 @@ incrementSchedulerJobLifecycleCounterImplementation jobType status merchantOpera
   version <- asks (.version)
   incrementSchedulerJobLifecycleCounterImplementation' cmContainer jobType status merchantOperatingCityId version
 
+incrementRedisMigrationErrorCounterImplementation ::
+  ( HasCoreMetrics r,
+    L.MonadFlow m,
+    MonadReader r m
+  ) =>
+  Text ->
+  Text ->
+  Text ->
+  m ()
+incrementRedisMigrationErrorCounterImplementation operation store kind = do
+  cmContainer <- asks (.coreMetrics)
+  version <- asks (.version)
+  L.runIO $
+    P.withLabel
+      cmContainer.redisMigrationErrorCounter
+      (operation, store, kind, version.getDeploymentVersion)
+      P.incCounter
+
 incrementSchedulerJobLifecycleCounterImplementation' :: L.MonadFlow m => CoreMetricsContainer -> Text -> Text -> Text -> DeploymentVersion -> m ()
 incrementSchedulerJobLifecycleCounterImplementation' cmContainers jobType status merchantOperatingCityId version =
   L.runIO $

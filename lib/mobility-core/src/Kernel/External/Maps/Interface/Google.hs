@@ -235,7 +235,7 @@ mkRoute' req route = do
   if null route.legs
     then do
       logTagWarning "GoogleMapsDirections" ("Empty route.legs, " <> show req)
-      return $ RouteInfo Nothing Nothing Nothing Nothing bound [] [] Nothing Nothing
+      return $ RouteInfo Nothing Nothing Nothing Nothing bound [] [] Nothing Nothing Nothing Nothing
     else do
       when (length route.legs > 1) $
         logTagWarning "GoogleMapsDirections" ("More than one element in route.legs, " <> show req)
@@ -250,7 +250,7 @@ mkRoute' req route = do
             (Just _, Just rp) -> decode rp.encodedPolyline
             _ -> stepPolylinePoints
       totalDuration <- durationInS route.duration & fromMaybeM (InternalError "No duration value provided in advanced directions API response")
-      return $ RouteInfo (Just totalDuration) totalStaticDuration (Just totalDistance) (Just distanceWithUnit) bound [] polylinePoints route.routeToken mbTrafficSegments
+      return $ RouteInfo (Just totalDuration) totalStaticDuration (Just totalDistance) (Just distanceWithUnit) bound [] polylinePoints route.routeToken mbTrafficSegments (traverse (durationInS . (.duration)) route.legs) (Just $ map (Meters . (.distanceMeters)) route.legs)
   where
     mkBounds :: GoogleMaps.ViewPort -> BoundingBoxWithoutCRS
     mkBounds viewport =
@@ -273,7 +273,7 @@ mkRoute req route = do
   if null route.legs
     then do
       logTagWarning "GoogleMapsDirections" ("Empty route.legs, " <> show req)
-      return $ RouteInfo Nothing Nothing Nothing Nothing bound [] [] Nothing Nothing
+      return $ RouteInfo Nothing Nothing Nothing Nothing bound [] [] Nothing Nothing Nothing Nothing
     else do
       when (length route.legs > 1) $
         logTagWarning "GoogleMapsDirections" ("More than one element in route.legs, " <> show req)
@@ -287,7 +287,7 @@ mkRoute req route = do
       -- snappedWayPoints = (\step -> (LatLong step.start_location.lat step.start_location.lng, LatLong step.end_location.lat step.end_location.lng)) <$> steps
 
       -- Basic Directions API does not return route tokens or traffic (Routes API v2 only).
-      return $ RouteInfo (Just totalDuration) Nothing (Just totalDistance) (Just distanceWithUnit) bound [] polylinePoints Nothing Nothing
+      return $ RouteInfo (Just totalDuration) Nothing (Just totalDistance) (Just distanceWithUnit) bound [] polylinePoints Nothing Nothing (Just $ map (fromIntegral . (.duration.value)) route.legs) (Just $ map (fromIntegral . (.distance.value)) route.legs)
   where
     mkBounds :: GoogleMaps.Bounds -> BoundingBoxWithoutCRS
     mkBounds gBound =

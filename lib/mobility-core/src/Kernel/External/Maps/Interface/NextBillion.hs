@@ -62,7 +62,9 @@ convertToRoute route =
       snappedWaypoints = [],
       points = PP.decode $ route.geometry,
       routeToken = Nothing,
-      trafficSegments = Nothing
+      trafficSegments = Nothing,
+      legDurations = Nothing,
+      legDistances = Nothing
     }
 
 latLongToPlace :: LatLong -> GoogleMaps.Place
