@@ -2,13 +2,14 @@ module Kernel.Storage.InMem.Management.Handler where
 
 import qualified Data.Aeson as Ae
 import qualified Data.HashMap.Strict as HM
-import Data.IORef (atomicModifyIORef', readIORef)
+import Data.IORef (readIORef)
 import Data.List (sort)
 import qualified Data.Text as T
 import Data.Time (timeToTimeOfDay, utctDayTime)
 import Kernel.Prelude
 import Kernel.Storage.Hedis.Config (HedisFlow)
 import Kernel.Storage.Hedis.Queries (runInMultiCloudRedisWrite, setExp)
+import Kernel.Storage.InMem (clearInMem)
 import Kernel.Storage.InMem.Management.Types
 import Kernel.Types.App (MonadFlow)
 import Kernel.Types.CacheFlow
@@ -78,18 +79,9 @@ refreshCache mbToken req = do
   inMemEnv <- asks (.inMemEnv)
   now <- getCurrentTime
   -- Applied atomically: the previous read-then-writeIORef pair silently
-  -- discarded any insert that landed between the two.
-  (deletedCount, remainingCount) <- case req.keyInfix of
-    Nothing ->
-      liftIO $
-        atomicModifyIORef' (inMemHashMap inMemEnv) $ \old ->
-          (InMemCacheInfo {cache = HM.empty, cacheSize = 0, createdAt = now}, (HM.size (cache old), 0))
-    Just infix_ ->
-      liftIO $
-        atomicModifyIORef' (inMemHashMap inMemEnv) $ \old ->
-          let toKeep = HM.filterWithKey (\k _ -> not (infix_ `T.isInfixOf` k)) (cache old)
-              newSize = foldl' (\acc keyInfo -> acc + keyInfo.cacheDataSize) 0 (HM.elems toKeep)
-           in (toKeep `seq` InMemCacheInfo {cache = toKeep, cacheSize = newSize, createdAt = old.createdAt}, (HM.size (cache old) - HM.size toKeep, HM.size toKeep))
+  -- discarded any insert that landed between the two. Background-refresh keys
+  -- are kept, marked stale; they count as remaining.
+  (deletedCount, remainingCount) <- liftIO $ clearInMem inMemEnv now req.keyInfix
   -- Write to Redis forceCleanup key so other pods also clean up
   let cleanupTimeOfDay = timeToTimeOfDay (utctDayTime now)
       val =
