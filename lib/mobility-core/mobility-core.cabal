@@ -1060,6 +1060,7 @@ test-suite mobility-core-tests
       ClickhouseValueTests
       ComputeIntersectionTests
       DistanceCalculation
+      GeometryTests
       HdfcCbxMapping
       HedisClusterPipeline
       InMemCache

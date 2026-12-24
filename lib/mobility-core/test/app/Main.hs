@@ -20,6 +20,7 @@ import ClickhouseValueTests (clickhouseValueTests)
 import ComputeIntersectionTests
 import DistanceCalculation
 import EulerHS.Prelude
+import GeometryTests (geometryTests)
 import HdfcCbxMapping (hdfcCbxMappingTests)
 import HedisClusterPipeline (hedisClusterPipelineTests)
 import InMemCache (inMemCacheTests)
@@ -59,6 +60,7 @@ specs = do
         [ joseTests,
           hdfcCbxMappingTests,
           computeIntersectionTests,
+          geometryTests,
           centesimalTests,
           clickhouseValueTests,
           signatureAuthTests,
