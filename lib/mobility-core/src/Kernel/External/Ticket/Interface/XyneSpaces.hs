@@ -404,6 +404,11 @@ decodeJsonBase64 lbs = do
 -- | Recognise the file type from its leading magic bytes. Falls back to the
 -- provided response Content-Type (already stripped of params) and finally to
 -- @application/octet-stream@ so Xyne at least gets a sensible upload.
+--
+-- An MP4 container doesn't say in its first bytes whether it holds sound or
+-- video: Android voice notes are sound-only but start with the generic @mp42@
+-- brand. So one the caller marked as @audio/*@ stays audio; otherwise Xyne
+-- lists the voice note as a video.
 detectMimeAndExt :: BS.ByteString -> Text -> (Text, Text)
 detectMimeAndExt bs ct
   | BS.take 8 bs == BS.pack [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] = ("image/png", "png")
@@ -420,7 +425,7 @@ detectMimeAndExt bs ct
      in if brand `elem` [BS.pack [0x68, 0x65, 0x69, 0x63], BS.pack [0x68, 0x65, 0x69, 0x78], BS.pack [0x6D, 0x69, 0x66, 0x31]]
           then ("image/heic", "heic")
           else
-            if brand == BS.pack [0x4D, 0x34, 0x41, 0x20]
+            if brand == BS.pack [0x4D, 0x34, 0x41, 0x20] || "audio/" `T.isPrefixOf` ct
               then ("audio/mp4", "m4a")
               else ("video/mp4", "mp4")
   | not (T.null ct) && ct /= "application/json" = (ct, extFromMime ct)
