@@ -34,6 +34,7 @@ module Kernel.Beam.Functions
     deleteWithDb, -- not used
     findAllWithKVAndConditionalDB,
     findAllWithKVInBatch,
+    oneExists,
     findOneWithKVRedis,
     logQueryData,
     findAllFromKvRedis,
@@ -572,6 +573,19 @@ findAllWithKVAndConditionalDB where' orderBy = withUpdatedMeshConfig (Proxy @tab
     Right res -> do
       fromTTypeRows (modelTableName @table) fromTType' res
     Left err -> throwError $ InternalError $ show err
+
+oneExists ::
+  forall table m r.
+  ( BeamTableFlow table m,
+    CacheFlow m r,
+    EsqDBFlow m r
+  ) =>
+  Where Postgres table ->
+  m Bool
+oneExists where' = withUpdatedMeshConfigForFindAll (Proxy @table) $ \updatedMeshConfig -> do
+  dbConf' <- getReadDBConfigInternal (modelTableName @table)
+  result <- KV.oneExistsKVConnector dbConf' updatedMeshConfig where'
+  either (throwError . InternalError . show) pure result
 
 -- | Redis-first find-all for an IN list over one key column. Postgres is queried only for the
 -- requested keys with no live KV row, instead of on every call as 'findAllWithKV' does.
