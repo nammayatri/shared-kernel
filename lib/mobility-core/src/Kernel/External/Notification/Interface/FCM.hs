@@ -242,6 +242,7 @@ interfaceCategoryToFCMNotificationType = \case
   Interface.EARLY_RIDE_END_SAFETY_CHECK -> FCM.EARLY_RIDE_END_SAFETY_CHECK
   Interface.BUS_REMINDER -> FCM.BUS_REMINDER
   Interface.FAV_BUS_ARRIVING -> FCM.FAV_BUS_ARRIVING
+  Interface.FAV_BUS_CARD_START -> FCM.FAV_BUS_CARD_START
 
 interfaceShowNotificationToFCMShowNotification :: Interface.ShowNotification -> FCM.FCMShowNotification
 interfaceShowNotificationToFCMShowNotification = \case

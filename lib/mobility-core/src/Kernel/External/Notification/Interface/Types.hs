@@ -151,6 +151,7 @@ data Category
   | EARLY_RIDE_END_SAFETY_CHECK
   | BUS_REMINDER
   | FAV_BUS_ARRIVING
+  | FAV_BUS_CARD_START
   deriving (Show, Eq, Read, Generic, Ord, ToSchema, ToJSON, FromJSON)
 
 $(mkBeamInstancesForEnum ''Category)

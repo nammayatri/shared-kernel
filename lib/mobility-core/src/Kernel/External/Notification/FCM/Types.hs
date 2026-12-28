@@ -225,6 +225,7 @@ data FCMNotificationType
   | EARLY_RIDE_END_SAFETY_CHECK
   | BUS_REMINDER
   | FAV_BUS_ARRIVING
+  | FAV_BUS_CARD_START
   deriving (Show, Eq, Read, Ord, Generic, ToJSON, FromJSON, ToJSONKey, FromJSONKey)
   deriving (PrettyShow) via Showable FCMNotificationType
 
@@ -877,6 +878,7 @@ data LiveActivityReq = LiveActivityReq
     liveActivityDismissalDate :: Maybe Int, -- unix seconds; defaults to now, or 10 minutes from now for end
     liveActivityAlertTitle :: Maybe Text, -- alert shown with the push; iOS requires an alert for start
     liveActivityAlertBody :: Maybe Text, -- sent only along with a title
+    liveActivityAlertSound :: Maybe Text,
     liveActivityApnsPriority :: Text -- "5" for routine updates, "10" for urgent ones
   }
   deriving (Show, Eq, Generic, ToJSON, FromJSON)
@@ -989,7 +991,8 @@ jsonApsData =
 
 data Alert = Alert
   { title :: Maybe Text,
-    body :: Maybe Text
+    body :: Maybe Text,
+    sound :: Maybe Text
   }
   deriving (Show, Eq, Generic)
 
