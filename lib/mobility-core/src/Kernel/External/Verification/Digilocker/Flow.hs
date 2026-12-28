@@ -267,9 +267,7 @@ checkDigiLockerPullDocumentResponse url resp = case resp of
   Left err -> do
     logError $ "DigiLocker Pull Document API call failed: " <> show err
     fromEitherM (digiLockerError url) (Left err)
-  Right resp' -> do
-    logDebug $ "DigiLocker Pull Document Response: " <> show resp'
-    validateDigiLockerPullDocumentResponse resp'
+  Right resp' -> validateDigiLockerPullDocumentResponse resp'
 
 validateDigiLockerPullDocumentResponse ::
   ( HasCallStack,
@@ -279,11 +277,11 @@ validateDigiLockerPullDocumentResponse ::
   DigiTypes.DigiLockerPullDocumentResponse ->
   m DigiTypes.DigiLockerPullDocumentResponse
 validateDigiLockerPullDocumentResponse resp = do
-  logDebug $ "DigiLocker Pull Document Response: " <> show resp
   when (DT.null resp.uri) $ do
     logError "DigiLocker Pull Document response validation failed: URI is missing"
     throwError $ DGLError "URI is missing in DigiLocker pull document response"
-  logInfo $ "DigiLocker Pull Document API call succeeded, URI: " <> resp.uri
+  -- The URI contains the document number, so it is not logged
+  logInfo "DigiLocker Pull Document API call succeeded"
   return resp
 
 getAadhaarXml ::

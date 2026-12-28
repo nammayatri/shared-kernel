@@ -31,6 +31,7 @@ import OsrmNavigationRoute (osrmNavigationRouteTests)
 import OsrmRoadTierTraffic (osrmRoadTierTrafficTests)
 import PartialIndexTests
 import Predicates
+import RedactTests (redactTests)
 import SettlementEmail
 import SignatureAuth
 import SlidingWindowLimiter
@@ -75,7 +76,8 @@ specs = do
           kmsSecretsTests,
           multiModalVehicleTypeTests,
           osrmNavigationRouteTests,
-          osrmRoadTierTrafficTests
+          osrmRoadTierTrafficTests,
+          redactTests
         ]
     inMemTests =
       localOption (mkTimeout 120000000) $

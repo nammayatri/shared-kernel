@@ -75,10 +75,10 @@ formatTag tag = "[" <> tag <> "]"
 appendLogContext' :: L.MonadFlow m => Text -> m ()
 appendLogContext' val = do
   oldLCText <- fromMaybe "" <$> L.getLoggerContext logContextKey
-  L.setLoggerContext logContextKey (oldLCText <> formatTag val)
+  L.setLoggerContext logContextKey (oldLCText <> formatTag (redactSecrets val))
 
 appendLogContext :: Text -> (IORef LogContext) -> IO (IORef LogContext)
-appendLogContext val _ = newIORef (HM.insert logContextKey (formatTag val) HM.empty)
+appendLogContext val _ = newIORef (HM.insert logContextKey (formatTag (redactSecrets val)) HM.empty)
 
 -- where
 --   func lc =

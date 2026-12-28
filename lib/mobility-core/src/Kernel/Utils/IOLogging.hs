@@ -36,7 +36,7 @@ import qualified Data.Time as Time
 import Kernel.Prelude
 import Kernel.Types.Logging
 import Kernel.Types.Time
-import Kernel.Utils.Redact (redactSecrets)
+import Kernel.Utils.Redact (RedactionMode (..), redactSecrets, redactionMode, showPersonalDataEnv)
 import System.Log.FastLogger
 
 type HasLog r = (HasFieldUpd "loggerEnv" r LoggerEnv, HasFieldUpd "requestId" r (Maybe Text), HasFieldUpd "sessionId" r (Maybe Text))
@@ -71,13 +71,16 @@ prepareLoggerEnv loggerConfig hostName = do
       then Just <$> prepareLogger (LogStdout defaultBufSize)
       else return Nothing
 
-  return $
-    LoggerEnv
-      { level = loggerConfig.level,
-        logRawSql = loggerConfig.logRawSql,
-        tags = [],
-        ..
-      }
+  let loggerEnv =
+        LoggerEnv
+          { level = loggerConfig.level,
+            logRawSql = loggerConfig.logRawSql,
+            tags = [],
+            ..
+          }
+  when (redactionMode == ShowPersonalData) $
+    logOutputIO loggerEnv WARNING ("Personal data is NOT hidden in logs: " <> T.pack showPersonalDataEnv <> " is on. Do not use it in production.") Nothing Nothing
+  return loggerEnv
   where
     prepareLogger logType = do
       (printLogFunc, cleanUpFunc) <- newFastLogger logType
@@ -99,7 +102,7 @@ logOutputIO :: (MonadIO m, MonadTime m) => LoggerEnv -> LogLevel -> Text -> Mayb
 logOutputIO logEnv logLevel message requestId sessionId = do
   when (logLevel >= logEnv.level) $ do
     now <- getCurrentTime
-    let formattedMessage = logFormatterText now logEnv.hostName logLevel logEnv.tags (redactSecrets message) requestId sessionId
+    let formattedMessage = logFormatterText now logEnv.hostName logLevel (redactSecrets <$> logEnv.tags) (redactSecrets message) requestId sessionId
     whenJust logEnv.fileLogger $ \logger ->
       liftIO . logger.printLogFunc $ toLogStr (A.encode formattedMessage <> "\n")
     whenJust logEnv.consoleLogger $ \logger ->
