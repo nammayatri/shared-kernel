@@ -31,6 +31,9 @@ data XyneSpacesCfg = XyneSpacesCfg
     -- | Channel for app issue tickets about special rides (intercity, rental,
     -- airport, scheduled). 'Nothing' keeps them in 'channelId'.
     specialRideChannelId :: Maybe Text,
+    -- | Channel for tickets raised from the driver app's Share Documents chat.
+    -- 'Nothing' keeps them in 'channelId'.
+    shareDocumentsChannelId :: Maybe Text,
     -- | Xyne user (by email) that tickets closed on creation, such as chatbot
     -- feedback, are assigned to. 'Nothing' leaves them unassigned.
     autoClosedAssigneeEmail :: Maybe Text,
