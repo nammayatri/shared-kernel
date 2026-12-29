@@ -34,6 +34,7 @@ import qualified Data.Aeson.KeyMap as AKM
 import qualified Data.Text as T
 import qualified Data.Time as Time
 import Kernel.Prelude
+import Kernel.Tools.IOProfiler (IOProfiler)
 import Kernel.Types.Logging
 import Kernel.Types.Time
 import Kernel.Utils.Redact (redactSecrets)
@@ -52,7 +53,8 @@ data LoggerEnv = LoggerEnv
     tags :: [Text],
     fileLogger :: Maybe Logger,
     consoleLogger :: Maybe Logger,
-    logRawSql :: Bool
+    logRawSql :: Bool,
+    ioProfiler :: Maybe IOProfiler
   }
   deriving (Generic)
 
@@ -76,6 +78,7 @@ prepareLoggerEnv loggerConfig hostName = do
       { level = loggerConfig.level,
         logRawSql = loggerConfig.logRawSql,
         tags = [],
+        ioProfiler = Nothing,
         ..
       }
   where

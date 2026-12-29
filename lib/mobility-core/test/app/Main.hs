@@ -22,6 +22,7 @@ import DistanceCalculation
 import EulerHS.Prelude
 import HdfcCbxMapping (hdfcCbxMappingTests)
 import HedisClusterPipeline (hedisClusterPipelineTests)
+import IOProfilerTests (ioProfilerTests)
 import InMemCache (inMemCacheTests)
 import Jose (joseTests)
 import KmsSecrets (kmsSecretsTests)
@@ -75,7 +76,8 @@ specs = do
           kmsSecretsTests,
           multiModalVehicleTypeTests,
           osrmNavigationRouteTests,
-          osrmRoadTierTrafficTests
+          osrmRoadTierTrafficTests,
+          ioProfilerTests
         ]
     inMemTests =
       localOption (mkTimeout 120000000) $
