@@ -158,3 +158,9 @@ utcTimeToText = T.pack . formatTime defaultTimeLocale "%FT%T%z"
 
 utcToEpochSeconds :: UTCTime -> Seconds
 utcToEpochSeconds = nominalDiffTimeToSeconds . utcTimeToPOSIXSeconds
+
+normalizeDateToIso :: Text -> Text
+normalizeDateToIso dateText =
+  maybe dateText (T.pack . formatTime defaultTimeLocale "%F") (parse "%d-%m-%Y" <|> parse "%d/%m/%Y")
+  where
+    parse fmt = parseTimeM True defaultTimeLocale fmt (T.unpack $ T.strip dateText) :: Maybe Day

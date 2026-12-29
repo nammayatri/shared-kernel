@@ -278,9 +278,9 @@ parseDLToDLFlow dlData = do
     DigiTypes.DigiLockerDLFlow
       { dlNumber = dlData.dlNumber,
         name = dlData.name,
-        dob = dlData.dob,
+        dob = normalizeDateToIso <$> dlData.dob,
         dlURL = Nothing, -- DigiLocker XML doesn't provide image URLs
-        expiryDate = dlData.expiryDate,
+        expiryDate = normalizeDateToIso <$> dlData.expiryDate,
         classOfVehicles = classOfVehicles,
         dateOfIssue = dlData.issueDate
       }
