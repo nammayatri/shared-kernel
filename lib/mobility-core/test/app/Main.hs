@@ -24,6 +24,7 @@ import HdfcCbxMapping (hdfcCbxMappingTests)
 import HedisClusterPipeline (hedisClusterPipelineTests)
 import InMemCache (inMemCacheTests)
 import Jose (joseTests)
+import KFinNPS (kfinNPSTests)
 import KmsSecrets (kmsSecretsTests)
 import MorthV2CryptoTests (morthV2CryptoTests)
 import MultiModalVehicleType
@@ -72,6 +73,7 @@ specs = do
           partialIndexTests,
           xyneSpacesTypeTests,
           morthV2CryptoTests,
+          kfinNPSTests,
           kmsSecretsTests,
           multiModalVehicleTypeTests,
           osrmNavigationRouteTests,

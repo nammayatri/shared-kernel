@@ -206,6 +206,15 @@ library
       Kernel.External.Notification.PayTM.Client
       Kernel.External.Notification.PayTM.Types
       Kernel.External.Notification.Types
+      Kernel.External.NPS.Interface
+      Kernel.External.NPS.Interface.KFin
+      Kernel.External.NPS.Interface.Types
+      Kernel.External.NPS.KFin.Config
+      Kernel.External.NPS.KFin.Crypto
+      Kernel.External.NPS.KFin.Error
+      Kernel.External.NPS.KFin.Flow
+      Kernel.External.NPS.KFin.Types
+      Kernel.External.NPS.Types
       Kernel.External.PartnerSdk.Aarokya.Flow
       Kernel.External.PartnerSdk.Aarokya.Types
       Kernel.External.PartnerSdk.Interface
@@ -1064,6 +1073,7 @@ test-suite mobility-core-tests
       HedisClusterPipeline
       InMemCache
       Jose
+      KFinNPS
       KmsSecrets
       MorthV2CryptoTests
       MultiModalVehicleType
