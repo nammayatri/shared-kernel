@@ -152,6 +152,7 @@ data Category
   | BUS_REMINDER
   | FAV_BUS_ARRIVING
   | FAV_BUS_CARD_START
+  | PICKUP_ETA
   deriving (Show, Eq, Read, Generic, Ord, ToSchema, ToJSON, FromJSON)
 
 $(mkBeamInstancesForEnum ''Category)
