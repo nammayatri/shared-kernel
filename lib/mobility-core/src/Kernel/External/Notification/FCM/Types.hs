@@ -226,6 +226,7 @@ data FCMNotificationType
   | BUS_REMINDER
   | FAV_BUS_ARRIVING
   | FAV_BUS_CARD_START
+  | PICKUP_ETA
   deriving (Show, Eq, Read, Ord, Generic, ToJSON, FromJSON, ToJSONKey, FromJSONKey)
   deriving (PrettyShow) via Showable FCMNotificationType
 
