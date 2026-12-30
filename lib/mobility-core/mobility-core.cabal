@@ -77,6 +77,7 @@ library
       Kernel.External.ChallanSearch.Signzy.Types
       Kernel.External.ChallanSearch.Types
       Kernel.External.Encryption
+      Kernel.External.Encryption.WithFallback
       Kernel.External.EventTracking
       Kernel.External.EventTracking.AppMonitor.API
       Kernel.External.EventTracking.AppMonitor.Config
