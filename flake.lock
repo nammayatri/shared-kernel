@@ -677,15 +677,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1798538698,
-        "narHash": "sha256-1DpQ7M5nGOFMzlZstOrAB4KEVVBm/bgeC3rB5G2PTv8=",
+        "lastModified": 1798709996,
+        "narHash": "sha256-36PUuWlNw+7hhIQ/yYnfKuxOKbBSnxFdqBNsEymzPlM=",
         "owner": "nammayatri",
         "repo": "euler-hs",
-        "rev": "590db8fe6ec2a3b60b0c2bae25ab1e7a12f8e069",
+        "rev": "943253390f89c3991122ccc1825212a86c784dab",
         "type": "github"
       },
       "original": {
         "owner": "nammayatri",
+        "ref": "backend/feat/targeted-cloud-list-reads",
         "repo": "euler-hs",
         "type": "github"
       }
