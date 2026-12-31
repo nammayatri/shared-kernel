@@ -96,7 +96,8 @@ overlayNotificationDataToFCM d =
       toastMessage = d.toastMessage,
       secondaryActions = d.secondaryActions,
       socialMediaLinks = d.socialMediaLinks,
-      showPushNotification = d.showPushNotification
+      showPushNotification = d.showPushNotification,
+      readAloudText = d.readAloudText
     }
 
 mergeEntityWithOverlay :: Value -> Maybe Interface.OverlayNotificationData -> Value
