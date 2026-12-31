@@ -37,6 +37,7 @@ module Kernel.Utils.Jose
     encryptJWE,
     decryptJWE,
     encryptJWEWith,
+    encryptNestedJWT,
     kidOf,
     parseRsaPublicKeyPem,
     parseRsaPrivateKeyPem,
@@ -229,13 +230,23 @@ decryptJWE priv compact =
 -- The AAD is the ASCII of the base64url protected header, per RFC 7516 -- not the decoded
 -- header, which is the usual way this is got wrong.
 encryptJWEWith :: (MonadRandom m) => JweContentEnc -> RSA.PublicKey -> Text -> BS.ByteString -> m (Either JoseError Text)
-encryptJWEWith enc pub kid plaintext = do
+encryptJWEWith enc pub kid = encryptWithHeader enc pub (jweHeader enc kid)
+
+-- | Encrypt an already signed JWT (@RSA-OAEP-256@ + @A256GCM@), marking the envelope with
+-- @cty: JWT@, which RFC 7519 §5.2 requires for nested JWTs.
+encryptNestedJWT :: (MonadRandom m) => RSA.PublicKey -> Text -> Text -> m (Either JoseError Text)
+encryptNestedJWT pub kid jws = encryptWithHeader A256GCM pub header (encodeUtf8 jws)
+  where
+    header = A.object ["alg" A..= ("RSA-OAEP-256" :: Text), "enc" A..= jweContentEncName A256GCM, "cty" A..= ("JWT" :: Text), "kid" A..= kid]
+
+encryptWithHeader :: (MonadRandom m) => JweContentEnc -> RSA.PublicKey -> A.Value -> BS.ByteString -> m (Either JoseError Text)
+encryptWithHeader enc pub headerJson plaintext = do
   cek <- getRandomBytes (cekLength enc) :: (MonadRandom m) => m BS.ByteString
   iv <- getRandomBytes (ivLength enc) :: (MonadRandom m) => m BS.ByteString
   eWrapped <- wrapKey pub cek
   pure $ do
     wrapped <- eWrapped
-    let header = b64u . BL.toStrict . A.encode $ jweHeader enc kid
+    let header = b64u . BL.toStrict . A.encode $ headerJson
     (ct, tag) <- contentEncrypt enc cek iv header plaintext
     pure . decodeUtf8 $
       header <> "." <> b64u wrapped <> "." <> b64u iv <> "." <> b64u ct <> "." <> b64u tag

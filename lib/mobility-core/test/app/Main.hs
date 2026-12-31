@@ -19,6 +19,7 @@ import Centesimal
 import ClickhouseValueTests (clickhouseValueTests)
 import ComputeIntersectionTests
 import DistanceCalculation
+import EShramRegistration (eshramRegistrationTests)
 import EulerHS.Prelude
 import HdfcCbxMapping (hdfcCbxMappingTests)
 import HedisClusterPipeline (hedisClusterPipelineTests)
@@ -57,6 +58,7 @@ specs = do
       testGroup
         "Unit tests"
         [ joseTests,
+          eshramRegistrationTests,
           hdfcCbxMappingTests,
           computeIntersectionTests,
           centesimalTests,
