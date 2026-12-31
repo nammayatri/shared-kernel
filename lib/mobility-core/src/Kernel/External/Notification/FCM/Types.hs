@@ -391,7 +391,8 @@ data FCMOverlayReq = FCMOverlayReq
     toastMessage :: Maybe Text,
     secondaryActions :: Maybe [Text],
     socialMediaLinks :: Maybe [FCMMediaLink],
-    showPushNotification :: Maybe Bool
+    showPushNotification :: Maybe Bool,
+    readAloudText :: Maybe Text
   }
   deriving (Eq, Show, Generic, ToSchema, FromJSON, PrettyShow)
 
@@ -515,7 +516,8 @@ data FCMOverlayNotificationJSON = FCMOverlayNotificationJSON
     toastMessage :: !(Maybe Text),
     secondaryActions :: !(Maybe [Text]),
     socialMediaLinks :: !(Maybe [FCMMediaLink]),
-    showPushNotification :: !(Maybe Bool)
+    showPushNotification :: !(Maybe Bool),
+    readAloudText :: !(Maybe Text)
   }
   deriving (Eq, Show, Generic, PrettyShow)
 

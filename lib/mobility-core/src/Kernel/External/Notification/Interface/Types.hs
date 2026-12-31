@@ -214,7 +214,8 @@ data OverlayNotificationData = OverlayNotificationData
     toastMessage :: Maybe Text,
     secondaryActions :: Maybe [Text],
     socialMediaLinks :: Maybe [FCMMediaLink],
-    showPushNotification :: Maybe Bool
+    showPushNotification :: Maybe Bool,
+    readAloudText :: Maybe Text
   }
   deriving (Eq, Show, Generic, FromJSON)
 
