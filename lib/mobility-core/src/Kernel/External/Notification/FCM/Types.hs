@@ -730,27 +730,29 @@ $(deriveJSON (aesonPrefix snakeCase) {omitNothingFields = True} ''FCMApnPayload)
 instance Default (FCMApnPayload a) where
   def = FCMApnPayload Nothing
 
-newtype FCMApnHeaders = FCMApnHeaders
-  { fcmApnsPriority :: Maybe Text
+data FCMApnHeaders = FCMApnHeaders
+  { fcmApnsPriority :: Maybe Text,
+    fcmApnsCollapseId :: Maybe Text
   }
-  deriving (Eq, Show)
-  deriving newtype (PrettyShow)
+  deriving (Eq, Show, Generic, PrettyShow)
 
 $(makeLenses ''FCMApnHeaders)
 
 instance ToJSON FCMApnHeaders where
   toJSON FCMApnHeaders {..} =
-    object
+    object $
       [ "apns-priority" .= fcmApnsPriority
       ]
+        <> ["apns-collapse-id" .= collapseId | Just collapseId <- [fcmApnsCollapseId]]
 
 instance FromJSON FCMApnHeaders where
   parseJSON = withObject "FCMApnHeaders" \o ->
     FCMApnHeaders
       <$> o .: "apns-priority"
+      <*> o .:? "apns-collapse-id"
 
 instance Default FCMApnHeaders where
-  def = FCMApnHeaders Nothing
+  def = FCMApnHeaders Nothing Nothing
 
 data FCMApnsConfig a = FCMApnsConfig
   { fcmaHeaders :: !(Maybe FCMApnHeaders),

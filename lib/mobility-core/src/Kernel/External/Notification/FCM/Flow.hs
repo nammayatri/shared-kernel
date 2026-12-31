@@ -87,7 +87,8 @@ createApnsConfig androidFcmData iosModifier =
   def{fcmaPayload = Just apnsPayload,
       fcmaHeaders =
         Just
-          ( def{fcmApnsPriority = Just "10"
+          ( def{fcmApnsPriority = Just "10",
+                fcmApnsCollapseId = androidFcmData.fcmNotificationId
                }
           )
      }
@@ -109,10 +110,16 @@ createApnsPayload androidData iosModifier =
           fcmData = Just (iosModifier androidData),
           fcmCategory = Just androidData.fcmNotificationType,
           fcmMutableContent = 1,
-          fcmSound = Just $ fromMaybe "" androidData.fcmNotificationJSON.fcmdSound,
+          fcmSound = Just apnsSound,
           fcmContentAvailable = 0,
           fcmBadge = if androidData.fcmShowNotification == DO_NOT_SHOW then Just 0 else Nothing
          }
+
+    apnsSound :: Text
+    apnsSound = case androidData.fcmNotificationJSON.fcmdSound of
+      Just sound | not (T'.null sound) -> sound
+      _ -> if androidData.fcmShowNotification == SHOW then "default" else ""
+
     title :: Maybe FCMNotificationTitle
     title = androidData.fcmNotificationJSON.fcmdTitle
 
