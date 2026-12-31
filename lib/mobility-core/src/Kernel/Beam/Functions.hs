@@ -130,6 +130,7 @@ meshConfig =
       multiCloudReadEnabled = False,
       kvCloudCodeRouting = True,
       kvCloudCodeWrite = False,
+      kvTargetedListRead = False,
       kvRedisMigrationPeers = [],
       redisTtl = 18000,
       kvHardKilled = True,
@@ -291,6 +292,7 @@ setMeshConfigWithTables modelName mSchema meshConfig' tables' = do
                   redisKeyPrefix' = HM.lookupDefault meshConfig'.redisKeyPrefix modelName tables'.tableRedisKeyPrefix
                   recacheEnabled = modelName `elem` fromMaybe [] tables'.tablesForRecacheFind
                   exactPagingEnabled' = modelName `elem` fromMaybe [] tables'.tablesForExactPaging
+                  targetedListRead' = modelName `elem` fromMaybe [] tables'.tablesForTargetedListRead
                   listReadsBothClouds = isJust mbTableCondition && (perTableConfigured || kvMultiCloudReadEnabledFor cloudConfig.kvMultiCloudReadClouds)
                   cloudCodeRouting'
                     | perTableConfigured = kvCloudDigitReadEnabledFor cloudConfig.kvCloudDigitReadClouds && maybe False (fromMaybe True . (.tableCloudCodePriority)) mbTableCondition
@@ -308,6 +310,7 @@ setMeshConfigWithTables modelName mSchema meshConfig' tables' = do
                     multiCloudReadEnabled = listReadsBothClouds,
                     kvCloudCodeRouting = cloudCodeRouting',
                     kvCloudCodeWrite = perTableConfigured && cloudCodeRouting',
+                    kvTargetedListRead = targetedListRead',
                     recacheFindEnabled = recacheEnabled,
                     exactPagingEnabled = exactPagingEnabled'
                   }
