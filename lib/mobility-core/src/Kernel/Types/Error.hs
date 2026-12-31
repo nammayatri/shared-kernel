@@ -44,6 +44,21 @@ data AuthError
   | IncorrectOTP
   | AccessDenied
   | HitsLimitError Int
+  | CapabilityMissing [Text]
+  | CapabilityEndpointUnmapped
+  | MerchantAccessMissing Text
+  | MerchantCityAccessMissing Text Text
+  | SessionCityMismatch Text Text
+  | SessionMerchantMismatch Text
+  | RoleNotPermitted Text
+  | PlatformNotServed Text Text
+  | CityNotSupported Text Text
+  | FleetOutOfScope
+  | OtpSessionNotAllowed
+  | SuperAdminOnly
+  | PersonNotManageable
+  | ResourceNotInMerchant Text
+  | S2SRequestRejected
   deriving (Eq, Show, IsBecknAPIError)
 
 instanceExceptionWithParent 'HTTPException ''AuthError
@@ -55,6 +70,21 @@ instance IsBaseError AuthError where
     AuthBlocked reason -> Just $ "Authentication process blocked: " <> reason
     AccessDenied -> Just "You have no access to this operation."
     HitsLimitError hitsLimitResetTime -> Just $ "Hits limit reached. Try again in " <> show hitsLimitResetTime <> " sec."
+    CapabilityMissing capabilityIds -> Just $ "You need one of these permissions to do this: " <> T.intercalate ", " capabilityIds
+    CapabilityEndpointUnmapped -> Just "This action is not set up for permissions yet. Contact support."
+    MerchantAccessMissing merchant -> Just $ "You don't have access to " <> merchant <> "."
+    MerchantCityAccessMissing merchant city -> Just $ "You don't have access to " <> merchant <> " in " <> city <> "."
+    SessionCityMismatch sessionCity requestCity -> Just $ "You are working in " <> sessionCity <> ", but this request is for " <> requestCity <> ". Switch city and try again."
+    SessionMerchantMismatch merchant -> Just $ "Your session is not for " <> merchant <> ". Switch merchant and try again."
+    RoleNotPermitted accessType -> Just $ "This action needs the " <> accessType <> " role."
+    PlatformNotServed merchant server -> Just $ merchant <> " is not set up for " <> server <> "."
+    CityNotSupported merchant city -> Just $ merchant <> " does not operate in " <> city <> "."
+    FleetOutOfScope -> Just "One or more selected fleets are outside your access."
+    OtpSessionNotAllowed -> Just "Your role needs a password and TOTP login. Log in again."
+    SuperAdminOnly -> Just "Only a super admin can do this."
+    PersonNotManageable -> Just "You can't manage this user."
+    ResourceNotInMerchant resource -> Just $ "This " <> resource <> " does not belong to the selected merchant."
+    S2SRequestRejected -> Just "This API key is not allowed to make this request."
     _ -> Nothing
 
 instance IsHTTPError AuthError where
@@ -70,12 +100,42 @@ instance IsHTTPError AuthError where
     IncorrectOTP -> "INCORRECT_OTP"
     AccessDenied -> "ACCESS_DENIED"
     HitsLimitError _ -> "HITS_LIMIT_EXCEED"
+    CapabilityMissing _ -> "CAPABILITY_MISSING"
+    CapabilityEndpointUnmapped -> "CAPABILITY_ENDPOINT_UNMAPPED"
+    MerchantAccessMissing _ -> "MERCHANT_ACCESS_MISSING"
+    MerchantCityAccessMissing _ _ -> "MERCHANT_CITY_ACCESS_MISSING"
+    SessionCityMismatch _ _ -> "SESSION_CITY_MISMATCH"
+    SessionMerchantMismatch _ -> "SESSION_MERCHANT_MISMATCH"
+    RoleNotPermitted _ -> "ROLE_NOT_PERMITTED"
+    PlatformNotServed _ _ -> "PLATFORM_NOT_SERVED"
+    CityNotSupported _ _ -> "CITY_NOT_SUPPORTED"
+    FleetOutOfScope -> "FLEET_OUT_OF_SCOPE"
+    OtpSessionNotAllowed -> "OTP_SESSION_NOT_ALLOWED"
+    SuperAdminOnly -> "SUPER_ADMIN_ONLY"
+    PersonNotManageable -> "PERSON_NOT_MANAGEABLE"
+    ResourceNotInMerchant _ -> "RESOURCE_NOT_IN_MERCHANT"
+    S2SRequestRejected -> "S2S_REQUEST_REJECTED"
   toHttpCode = \case
     Unauthorized -> E401
     InvalidToken _ -> E401
     AccessDenied -> E403
     TokenIsNotVerified -> E403
     HitsLimitError _ -> E429
+    CapabilityMissing _ -> E403
+    CapabilityEndpointUnmapped -> E403
+    MerchantAccessMissing _ -> E403
+    MerchantCityAccessMissing _ _ -> E403
+    SessionCityMismatch _ _ -> E403
+    SessionMerchantMismatch _ -> E403
+    RoleNotPermitted _ -> E403
+    PlatformNotServed _ _ -> E403
+    CityNotSupported _ _ -> E403
+    FleetOutOfScope -> E403
+    OtpSessionNotAllowed -> E403
+    SuperAdminOnly -> E403
+    PersonNotManageable -> E403
+    ResourceNotInMerchant _ -> E403
+    S2SRequestRejected -> E403
     _ -> E400
 
 instance IsAPIError AuthError
