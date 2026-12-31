@@ -589,6 +589,7 @@ library
       Kernel.Streaming.MonadConsumer
       Kernel.Streaming.MonadProducer
       Kernel.Tools.ARTUtils
+      Kernel.Tools.IOProfiler
       Kernel.Tools.Logging
       Kernel.Tools.LoopGracefully
       Kernel.Tools.Metrics.AppMetrics
@@ -1063,6 +1064,7 @@ test-suite mobility-core-tests
       HdfcCbxMapping
       HedisClusterPipeline
       InMemCache
+      IOProfilerTests
       Jose
       KmsSecrets
       MorthV2CryptoTests
